@@ -532,10 +532,12 @@
         <div style="margin-top:20px;padding-top:20px;border-top:1px solid var(--border)">
           <h3 style="font-size:14px;margin-bottom:4px">Language Servers (LSP)</h3>
           <p style="font-size:12px;color:var(--muted);margin-bottom:8px">
-            opencode-style: when the agent edits a file, its language server's diagnostics are fed back so it fixes its own errors.
+            They find mistakes in the files the agent edits, so that it can fix them itself.
             Configure in <code>config.json</code> — <code>"lsp": true/false</code> or per-server overrides.
           </p>
           <div id="lsp-status-list" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+          <button id="lsp-install" class="btn btn-secondary" style="margin-top:8px;display:none" onclick="installLsp()">Install the missing ones</button>
+          <span id="lsp-install-status" style="font-size:12px;color:var(--muted)"></span>
         </div>
 
         <div style="margin-top:20px;padding-top:20px;border-top:1px solid var(--border)">
@@ -626,6 +628,24 @@
               </div>
               <button class="btn btn-accent btn-sm" onclick="saveGoogleOAuthConfig()">Save</button>
               <span id="google-oauth-setup-status" style="font-size:12px;color:var(--muted);flex-basis:100%"></span>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border)">
+              <button class="btn btn-accent btn-sm" onclick="startMicrosoftSignIn()">Sign in with Microsoft</button>
+              <span style="font-size:11px;color:var(--muted)">Outlook, Hotmail, Live, MSN and Microsoft 365.</span>
+              <button class="btn btn-secondary btn-sm" style="margin-left:auto" onclick="toggleMicrosoftSetup()">⚙ Microsoft setup</button>
+            </div>
+            <div id="microsoft-setup" style="display:none;gap:8px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border)">
+              <div style="font-size:11px;color:var(--muted);flex-basis:100%">
+                Once, with your own Microsoft account: open
+                <a href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noopener" style="color:var(--accent2)">App registrations</a>,
+                press "New registration", allow "any organizational directory and personal Microsoft accounts", and add the platform
+                "Mobile and desktop applications" with this redirect URI:
+                <code id="microsoft-redirect-uri" style="font-size:10px;background:rgba(255,255,255,.05);padding:1px 4px;border-radius:3px"></code>.
+                Under Authentication, set "Allow public client flows" to Yes. Then paste the Application (client) ID here. No secret is needed.
+              </div>
+              <input type="text" id="microsoft-client-id" placeholder="Application (client) ID" style="width:auto;flex:1;min-width:220px">
+              <button class="btn btn-accent btn-sm" onclick="saveMicrosoftConfig()">Save</button>
+              <span id="microsoft-setup-status" style="font-size:12px;color:var(--muted);flex-basis:100%"></span>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap">
               <select id="email-provider-select" style="width:auto;min-width:180px" onchange="onEmailProviderChange()"></select>

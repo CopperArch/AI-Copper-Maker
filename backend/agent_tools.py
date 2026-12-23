@@ -22,7 +22,7 @@ import repo_map
 import search_api
 import skills
 from http_util import http_client, PROBE_TIMEOUT
-from procs import run_shell
+from procs import kill_tree, run_shell
 from storage import read_document, write_document
 
 logger = logging.getLogger(__name__)
@@ -46,7 +46,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "execute_code",
-            "description": "Execute a short script or program in a sandbox and return its output. C/C++/Rust/Go/C# are compiled (or built) first; SQL runs against a fresh in-memory SQLite database and prints SELECT results as tab-separated rows.",
+            "description": "Run a short script or program and return its output. SQL runs on a fresh in-memory SQLite database.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -61,7 +61,7 @@ TOOLS = [
         "type": "function",
         "function": {
         "name": "web_search",
-        "description": "Search the web for current facts, documentation, tutorials, or APIs. Results are snippets, not whole pages: if they don't directly contain the exact fact you need (a count, date, version, name), re-search with a more targeted query built around the question's key entity instead of answering from memory. When fresh search results conflict with what you remember, trust the retrieved source and say where it came from.",
+        "description": "Search the web. Returns snippets: if the exact fact is not in them, search again more precisely instead of answering from memory.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -75,11 +75,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read the contents of a file from the projects directory",
+            "description": "Read a file. Long files come in parts: pass start_line (and lines) to read on, or only the part you need.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative file path within the user's home directory"}
+                    "path": {"type": "string", "description": "Relative file path within the user's home directory"},
+                    "start_line": {"type": "integer", "description": "First line to read, from 1"},
+                    "lines": {"type": "integer", "description": "How many lines to read"}
                 },
                 "required": ["path"]
             }
@@ -89,7 +91,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Write content to a file in the projects directory",
+            "description": "Create a file, or replace all of it.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -104,7 +106,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List files and directories in a project folder",
+            "description": "List a folder.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -132,7 +134,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "search_files",
-            "description": "Search for files by name pattern. Supports wildcards like *.py, *.md, README*. Leave path empty to search the whole system — home directory plus every mounted removable/external/network drive — not just one folder.",
+            "description": "Find files by name pattern (*.py, README*). Without a path: the whole home folder and all drives.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -147,7 +149,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "find_file",
-            "description": "Find a specific file by name anywhere in the home directory or any mounted removable/external/network drive — not limited to one project folder. Useful for finding README.md, config files, or locating a project you're not sure the exact path of.",
+            "description": "Find one file by its name anywhere in the home folder and on all drives.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -161,7 +163,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_skill",
-            "description": "Fetch the full step-by-step instructions for a saved skill by name (skill names+descriptions are listed in the system prompt). Call this before following a skill.",
+            "description": "Get the instructions of a saved skill by its exact name.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -175,7 +177,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "semantic_search",
-            "description": "Search indexed project files by meaning, not just filename — finds relevant code/text even if it doesn't contain the exact search words. Requires the project to have been indexed first (Search tab > Index My Files).",
+            "description": "Search the indexed files by meaning.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -189,7 +191,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "check_command",
-            "description": "Check whether a command-line program is installed and on PATH (e.g. dotnet, npm, docker, msbuild). Use this BEFORE attempting to build/run something with a toolchain you haven't confirmed exists on this machine, instead of assuming it's there and finding out only when the build fails.",
+            "description": "Check whether a program (dotnet, npm, docker...) is installed.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -203,7 +205,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Actually run a shell command and return its real stdout/stderr and exit code — use this to install packages (npm install, pip install, cargo install), clone repos (git clone), run builds/tests, or any other real action, instead of just telling the user what command they should run. Runs as the user's own account with real effects; it is not a sandbox. Prefer a non-root approach (e.g. a user-scope flatpak install) when one exists. If a command genuinely needs root, prefix it with `sudo` — this pauses and shows the human a password prompt in their browser, then continues automatically once they answer (or reports back that they declined/it timed out); it does not fail silently.",
+            "description": "Run a shell command and return its output and exit code. It runs for real, as the user. Start it with sudo only when it needs administrator rights: the user is then asked.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -218,7 +220,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": "Make a surgical edit to an EXISTING file by replacing an exact old_string with new_string, and get back a unified diff of what changed. STRONGLY PREFER this over write_file when the file already exists — rewriting a whole file from memory silently loses whatever you misremembered, while a targeted edit can only touch what you explicitly named. old_string must match the file's content exactly (including whitespace/indentation) and must be unique in the file — include 2-3 surrounding lines of context to make it unique. If the file doesn't exist yet, it's created with new_string (same as write_file).",
+            "description": "Replace an exact, unique old_string in a file with new_string; returns the diff. Include 2-3 lines around it. Use this, not write_file, for files that exist.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -235,7 +237,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "code_map",
-            "description": "Get an overview of a code base: its most important files, best first, and the functions and classes each defines with line numbers. Start here when you do not know a project yet; then read or grep the files that matter.",
+            "description": "Overview of a code base: its most important files and what each defines, with line numbers. Start here in a project you do not know.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -250,7 +252,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "grep_files",
-            "description": "Search file CONTENTS for a regex (like ripgrep/grep) and get matching lines with file:line numbers — this is how you find where a function/variable/config/error string is actually used, as opposed to search_files which only matches file NAMES. Leave path empty to search the whole system (home + every mounted drive). Skips binary files and common junk dirs (node_modules, .git, venv).",
+            "description": "Search inside files for a regex; returns file:line. Without a path: the whole home folder and all drives.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -267,7 +269,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "todo_write",
-            "description": "Create or update the session's task list so you (and the user) can track multi-step progress. For any task needing 3+ steps, call this FIRST with the full plan, then update statuses (pending/in_progress/completed) as you go. This replaces the whole list each call — always send the complete updated list, not a delta.",
+            "description": "Set the task list the user sees. Always send the whole list, with statuses pending, in_progress or completed.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -291,7 +293,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "task",
-            "description": "Delegate a self-contained sub-task to a fresh subagent with its own clean context window and the same tools, and get back its final report. Use this for research/exploration that would otherwise flood your own context with file contents or long command output (e.g. 'find every place the auth token is refreshed and summarize the flow') — the subagent reads the files in ITS context and only the distilled findings come back to you. The subagent cannot sudo or ask the user questions; describe the goal fully, including which directory to look in and what the output should contain. Optional 'agent' parameter: name one of the specialist agents listed in the system prompt (exact name) and its persona/instructions will drive the subagent — prefer this when the request matches a specialist.",
+            "description": "Give a self-contained job, such as reading many files, to a subagent with its own context; only its report comes back. Say which folder and what to report. agent = exact name of a specialist from the list.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -398,6 +400,50 @@ async def _run_privileged_command(command: str, cwd: Path, password: str, timeou
     if len(output) > 1600:
         output = "...[truncated]...\n" + output[-1600:]
     return f"$ sudo {cmd}\n(exit code {proc.returncode})\n{output or '(no output)'}"
+
+
+READ_CHARS = 7000  # what fits into one tool result, see agent._clip_for_model
+
+
+def _part_of_file(content: str, start: int | None, count: int | None) -> str:
+    """The lines asked for, as many as fit, and how to read on."""
+    all_lines = content.splitlines(keepends=True)
+    first = max(1, int(start or 1))
+    wanted = all_lines[first - 1:first - 1 + int(count)] if count else all_lines[first - 1:]
+    text, taken = "", 0
+    for line in wanted:
+        if text and len(text) + len(line) > READ_CHARS:
+            break
+        text += line[:READ_CHARS]
+        taken += 1
+    last = first + taken - 1
+    if taken == len(all_lines):
+        return text
+    if not taken:
+        return f"The file has only {len(all_lines)} lines."
+    more = f"; read on with start_line={last + 1}" if last < len(all_lines) else ""
+    return f"[lines {first}-{last} of {len(all_lines)}{more}]\n{text}"
+
+
+async def _shorter_output(command: str) -> str:
+    """The same command through RTK (github.com/rtk-ai/rtk), which leaves out
+    of its output what a model does not need. Unchanged if RTK is not installed
+    or has nothing for it."""
+    rtk = shutil.which("rtk")
+    # RTK would run another Python's pytest, and shows files differently from what they are.
+    if not rtk or re.search(r"\bpython|\bpytest|\bcat\b|\btype\b|\bhead\b|\btail\b|\brtk\b", command):
+        return command
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            rtk, "rewrite", command, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), 5)
+        finally:
+            await kill_tree(proc)
+    except (OSError, asyncio.TimeoutError):
+        return command
+    return out.decode(errors="replace").strip() or command
 
 
 def _unified_diff(before: str, after: str, path: str) -> str:
@@ -570,14 +616,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             if not target.is_file():
                 return f"File not found: {req.path}"
             content = target.read_text(encoding="utf-8", errors="replace")
-            # Whole-home read reach means this can be a multi-gigabyte file —
-            # cap it rather than blowing up the model's context (and the
-            # conversation store), with a marker so the model knows.
-            if len(content) > 300_000:
-                content = (content[:300_000]
-                           + "\n...[truncated: file is larger than 300000 characters — "
-                             "search or read specific sections instead of assuming you saw all of it]")
-            return content
+            return _part_of_file(content, args.get("start_line"), args.get("lines"))
 
         elif name == "write_file":
             req = files_api.FileWriteRequest(**args)
@@ -813,7 +852,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             if not target.exists():
                 target = base
             try:
-                code, output = await run_shell(command, str(target), timeout=180)
+                code, output = await run_shell(await _shorter_output(command), str(target), timeout=180)
                 if code is None:
                     return (f"Command timed out after 180s and was killed: {command}\n"
                              f"For long-running processes, run them in the background (e.g. append `&`) "

@@ -483,7 +483,8 @@ function onEmailProviderChange() {
   const key = document.getElementById('email-provider-select').value;
   const p = emailProviders[key];
   document.getElementById('email-custom-hosts').style.display = key === 'custom' ? 'flex' : 'none';
-  document.getElementById('email-provider-note').textContent = p?.note || '';
+  document.getElementById('email-provider-note').innerHTML = escHtml(p?.note || '') +
+    (p?.key_url ? ` <a href="${escHtml(p.key_url)}" target="_blank" rel="noopener" style="color:var(--accent2)">Get one here</a>` : '');
 }
 
 let lastAutoDetectedEmail = '';

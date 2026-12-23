@@ -460,3 +460,43 @@ async function scanEmailForEvents(i) {
     status.textContent = 'Error: ' + err.message;
   }
 }
+
+// ── Microsoft sign-in ────────────────────────────────────────────────────────
+
+async function toggleMicrosoftSetup(show) {
+  const box = document.getElementById('microsoft-setup');
+  box.style.display = (show ?? box.style.display === 'none') ? 'flex' : 'none';
+  const { redirect_uri } = await (await fetch(`${API}/api/oauth/microsoft/config`)).json();
+  document.getElementById('microsoft-redirect-uri').textContent = redirect_uri;
+}
+
+async function saveMicrosoftConfig() {
+  const status = document.getElementById('microsoft-setup-status');
+  const r = await fetch(`${API}/api/oauth/microsoft/config`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_id: document.getElementById('microsoft-client-id').value })
+  });
+  status.textContent = r.ok ? '✓ Saved. Now press "Sign in with Microsoft".' : (await r.json()).detail;
+}
+
+async function startMicrosoftSignIn() {
+  // Opened before anything is awaited, or the browser takes it for an advert.
+  const popup = window.open('', 'microsoft-oauth', 'width=520,height=680');
+  const { configured } = await (await fetch(`${API}/api/oauth/microsoft/config`)).json();
+  if (!configured) {
+    popup?.close();
+    toggleMicrosoftSetup(true);
+    document.getElementById('microsoft-setup-status').textContent = 'This is needed once, before the first sign-in.';
+    return;
+  }
+  if (!popup) {
+    alert('Your browser blocked the sign-in window. Allow pop-ups for this site and try again.');
+    return;
+  }
+  popup.location = `${API}/api/oauth/microsoft/login`;
+  const timer = setInterval(() => {
+    if (!popup.closed) return;
+    clearInterval(timer);
+    loadEmailAccounts();
+  }, 500);
+}

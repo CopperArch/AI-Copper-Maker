@@ -626,6 +626,59 @@ class SignInTests(unittest.TestCase):
             self.assertRegex(json.loads(seen[-1].content)["start"]["dateTime"], r"[+-]\d\d:\d\d$")
 
 
+class MicrosoftSignInTests(unittest.TestCase):
+    ID = "1a2b3c4d-1234-1234-1234-1a2b3c4d5e6f"
+
+    def test_sign_in_adds_the_mailbox_and_keeps_the_newest_token(self):
+        asked = []
+
+        def microsoft(request):
+            form = {k: v[0] for k, v in parse_qs(request.content.decode()).items()}
+            asked.append(form)
+            who = base64.urlsafe_b64encode(json.dumps({"preferred_username": "ann@hotmail.co.uk"}).encode()).decode().rstrip("=")
+            return httpx.Response(200, json={"access_token": "at", "refresh_token": f"rt{len(asked)}", "id_token": f"h.{who}.s"})
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mail, "MICROSOFT_OAUTH_FILE", Path(tmp) / "m.json"), \
+                patch.object(core, "EMAIL_ACCOUNTS_FILE", Path(tmp) / "e.json"), \
+                patch.object(mail, "http_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(microsoft))):
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081", follow_redirects=False)
+            self.assertIn("not set up", client.get("/api/oauth/microsoft/login").text)
+            self.assertEqual(client.post("/api/oauth/microsoft/config", json={"client_id": "nonsense"}).status_code, 400)
+            client.post("/api/oauth/microsoft/config", json={"client_id": f" {self.ID} "})
+
+            login = {k: v[0] for k, v in parse_qs(urlsplit(client.get("/api/oauth/microsoft/login").headers["location"]).query).items()}
+            self.assertEqual(login["redirect_uri"], "http://localhost:8081/api/oauth/microsoft/callback")
+            self.assertIn("expired", client.get("/api/oauth/microsoft/callback", params={"code": "c", "state": "forged"}).text)
+            self.assertEqual(asked, [])
+
+            for _ in range(2):  # signing in twice must not add it twice
+                state = parse_qs(urlsplit(client.get("/api/oauth/microsoft/login").headers["location"]).query)["state"][0]
+                done = client.get("/api/oauth/microsoft/callback", params={"code": "c", "state": state})
+                self.assertIn("Signed in as ann@hotmail.co.uk", done.text)
+            self.assertNotIn("client_secret", asked[0])
+            accounts = client.get("/api/email/accounts")
+            self.assertEqual(len(accounts.json()["accounts"]), 1)
+            self.assertNotIn("rt2", accounts.text + client.get("/api/oauth/microsoft/config").text)
+
+            account = core._load_json_list(core.EMAIL_ACCOUNTS_FILE)[0]
+            self.assertEqual(account["imap_host"], "outlook.office365.com")
+            for used in ("rt2", "rt3"):
+                self.assertEqual(asyncio.run(mail._access_token(account)), "at")
+                self.assertEqual(asked[-1]["refresh_token"], used)
+
+    def test_a_refusal_is_shown_as_text(self):
+        with patch.object(mail, "MICROSOFT_CLIENT_ID", self.ID), patch.object(mail, "MICROSOFT_OAUTH_FILE", Path("no such file")):
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081", follow_redirects=False)
+            state = parse_qs(urlsplit(client.get("/api/oauth/microsoft/login").headers["location"]).query)["state"][0]
+            page = client.get("/api/oauth/microsoft/callback", params={"state": state, "error": "x", "error_description": "<script>1"}).text
+        self.assertIn("&lt;script&gt;1", page)
+
+    def test_country_addresses_are_recognised(self):
+        for domain, provider in {"hotmail.co.uk": "outlook", "live.nl": "outlook", "outlook.com": "outlook", "yahoo.fr": "yahoo",
+                                 "yahoo.com.au": "yahoo", "gmail.com": "gmail", "live.example.com": None, "example.org": None}.items():
+            self.assertEqual(mail._known_provider(domain), provider, domain)
+
+
 class MailTests(unittest.TestCase):
     """Sequence numbers and UIDs differ on any mailbox that ever had a delete."""
 
@@ -812,6 +865,28 @@ class SafetyTests(TempDbCase):
             self.assertTrue(done.wait(5))
         self.assertNotIn("Remove-Item", " ".join(calls[0][0]))
         self.assertEqual(calls[0][1]["env"]["ACM_TITLE"], nasty)
+
+
+class LanguageServerTests(unittest.TestCase):
+    def test_servers_may_write_a_windows_address_differently(self):
+        with patch.object(lsp, "WINDOWS", True):
+            self.assertEqual(lsp._LspClient._key("file:///c%3A/Users/A/b.ts"), lsp._LspClient._key("file:///C:/Users/A/b.ts"))
+        with patch.object(lsp, "WINDOWS", False):
+            self.assertNotEqual(lsp._LspClient._key("file:///a/B.ts"), lsp._LspClient._key("file:///a/b.ts"))
+
+    def test_one_failed_install_does_not_stop_the_rest(self):
+        got = []
+
+        async def run():
+            with patch.object(lsp.shutil, "which", side_effect=lambda p: p in ("node", "npm")), \
+                    patch.object(lsp, "_get_npm_packages", AsyncMock(side_effect=RuntimeError("offline"))), \
+                    patch.object(lsp, "_get_pip_package", AsyncMock(side_effect=got.append)), \
+                    patch.object(lsp, "_get_rust_analyzer", AsyncMock(side_effect=lambda: got.append("rust"))), \
+                    patch.object(lsp, "_get_rtk", AsyncMock(side_effect=lambda: got.append("rtk"))):
+                return [event async for event in lsp._install()]
+        events = asyncio.run(run())
+        self.assertEqual(got, ["shellcheck", "clangd", "rust", "rtk"])
+        self.assertIn("Bash: offline", events[-1]["error"])
 
 
 class ProviderTests(unittest.TestCase):
