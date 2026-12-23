@@ -138,7 +138,7 @@ class AgentCoreTests(unittest.TestCase):
 
                 self.assertEqual(
                     cloud.CLOUD_PROVIDERS["testonlycloud"],
-                    {"label": "Testonly Cloud (free)", "default_model": "testonly-model-1"},
+                    {"label": "Testonly Cloud (free)", "default_model": "testonly-model-1", "key_url": None},
                 )
                 self.assertEqual(cloud.OPENAI_COMPATIBLE_BASE_URLS["testonlycloud"], "https://api.testonly.example/v1")
                 self.assertEqual(
