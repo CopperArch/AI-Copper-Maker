@@ -309,10 +309,12 @@ function renderFeatureTags() {
 
 let foundGame = { name: '', rules: '' };
 let studied = { key: '', design: '' };
+let readingGame = null; // stops the reading of a game's files
+let installedGames = [];
 
 async function listInstalledGames() {
-  const { games } = await fetch(`${API}/api/games/installed`).then(r => r.json()).catch(() => ({ games: [] }));
-  document.getElementById('installed-games').innerHTML = games.map(g => `<option value="${escHtml(g.path)}">${escHtml(g.name)}</option>`).join('');
+  installedGames = await fetch(`${API}/api/games/installed`).then(r => r.json()).then(d => d.games || []).catch(() => []);
+  document.getElementById('installed-games').innerHTML = installedGames.map(g => `<option value="${escHtml(g.path)}">${escHtml(g.name)}</option>`).join('');
 }
 
 // Reads the game's own files and has the model write down how it works.
@@ -322,7 +324,7 @@ async function studyGame(model, name, path) {
   const say = text => { document.getElementById('game-results').textContent = text; };
   const run = async (url, body) => {
     const res = await fetch(API + url, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: readingGame.signal,
     });
     if (!res.ok) throw new Error(await responseError(res));
     for await (const data of readNdjson(res)) {
@@ -348,6 +350,7 @@ function gameAskedFor(text) {
 
 function recreateGame(name) {
   document.getElementById('gen-name').value = name;
+  document.getElementById('game-path').value = '';
   const platform = document.getElementById('gen-platform');
   platform.value = 'game';
   platform.dispatchEvent(new Event('change'));
@@ -461,6 +464,7 @@ async function checkProject(model, name, platform, content) {
 }
 
 async function generateProject() {
+  if (readingGame) { readingGame.abort(); return; }
   const model = document.getElementById('model-select').value;
   if (!model) { alert('Select a model first'); return; }
   if (!modelReady(model)) return;
@@ -472,16 +476,18 @@ async function generateProject() {
   if (platform === 'game') {
     if (foundGame.name !== name) await findGame();
     rules = foundGame.rules;
-    const path = document.getElementById('game-path').value.trim();
+    const plain = text => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+    await listInstalledGames();
+    const path = document.getElementById('game-path').value.trim() || installedGames.find(g => plain(g.name) === plain(name))?.path;
     if (path) {
-      const button = document.getElementById('gen-btn');
-      button.disabled = true; button.textContent = 'Reading the game...';
+      readingGame = new AbortController();
+      document.getElementById('gen-btn').textContent = 'Skip reading the game\'s files';
       try {
         rules = `Taken from the game's own files:\n${await studyGame(model, name, path)}\n\n${rules}`;
       } catch (err) {
-        document.getElementById('game-results').textContent = `The game's files could not be used: ${err.message}. Going by its written rules instead.`;
+        document.getElementById('game-results').textContent = `${err.name === 'AbortError' ? 'Skipped the game\'s files' : `The game's files could not be used: ${err.message}`}. Going by its written rules instead.`;
       }
-      button.disabled = false;
+      readingGame = null;
     }
   }
 

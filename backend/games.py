@@ -85,7 +85,7 @@ def _match(listed: dict, name: str) -> tuple[dict | None, list[dict]]:
 
 async def _github(client, name: str) -> list[dict]:
     response = await client.get("https://api.github.com/search/repositories", params={
-        "q": f"{name} game in:name,description", "sort": "stars", "per_page": 6})
+        "q": f"{name} in:name", "sort": "stars", "per_page": 6})
     response.raise_for_status()
     return [{"name": r["full_name"], "url": r["html_url"], "about": r["description"] or "", "stars": r["stargazers_count"],
              "langs": r["language"] or "", "license": (r["license"] or {}).get("spdx_id") or "no licence given"}

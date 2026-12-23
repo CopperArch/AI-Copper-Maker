@@ -1,4 +1,4 @@
-# AI Copper Maker REV 1.4.0
+# AI Copper Maker REV 1.5.0
 
 <p align="center"><img src="frontend/assets/logo.png" alt="AI Copper Maker" width="640"></p>
 
@@ -9,6 +9,36 @@ Built by [CopperArch](https://github.com/CopperArch).
 ## License
 
 Free software under the [GNU General Public License 3.0](LICENSE): use it, change it and share it, for any purpose, as long as what you share stays under the same licence. It comes **without any warranty, and its authors accept no liability** (sections 15 and 16). What you make with it, and having the right to read or copy a game or app, is your own responsibility.
+
+---
+
+## REV 1.5.0 (v1.5.0) — What's New
+
+### Free models without a key to copy
+- **Sign in with OpenRouter** — press the button under the model picker, sign in once, and use any model of your account. You can also paste a key there.
+- **Free online models are in the picker** — the list is OpenRouter's own, as it is that hour. Pick one and go. OpenRouter needs an account (free, no card) and limits how many free messages you can send a day.
+- **Get a key** — every provider's name and button open the page where that provider hands out keys.
+
+### Recreate a game from its own files
+- **Just ask** — type *make me a game identical to …* in the chat.
+- **Reads a game you have** — pick an installed game (Steam, Epic, GOG, itch), or give its folder or file, in Generate Project. The app sees what the game was made with, fetches the right open-source tool and turns the game back into code, levels and numbers. The model writes a design from that, saved as `DESIGN.md`, and the new game is built from it. If a free model reaches its daily limit, generate again later and it carries on.
+
+| Made with | Read by |
+|---|---|
+| Unity | [AssetRipper](https://github.com/AssetRipper/AssetRipper) |
+| Godot | [Godot RE Tools](https://github.com/GDRETools/gdsdecomp) |
+| GameMaker | [UndertaleModTool](https://github.com/UnderminersTeam/UndertaleModTool) |
+| .NET (XNA, MonoGame, FNA) | [ILSpy](https://github.com/icsharpcode/ILSpy) |
+| Java and Android | [JADX](https://github.com/skylot/jadx) |
+| Flash | [JPEXS](https://github.com/jindrapetrik/jpexs-decompiler) |
+| LÖVE, RPG Maker MV/MZ, Ren'Py, web and Electron | the app itself |
+| Its maker's own engine | [Ghidra](https://github.com/NationalSecurityAgency/ghidra), which can take hours |
+
+  Unreal Engine games and encrypted games cannot be read; those are recreated from their written rules. On ARM64 Linux there are no builds of the tools for Godot, GameMaker and own engines. How close the result gets depends on the model: a small game can come out much like the original, a huge one will not. The original's artwork, music and characters are not copied. Only read games you have the right to.
+- **No size or time limits** on reading apps and games or downloading remakes.
+
+### Licence
+- AI Copper Maker is now under the GNU GPL 3.0.
 
 ---
 

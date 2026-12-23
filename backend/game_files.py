@@ -370,6 +370,11 @@ public class ExportGame extends GhidraScript {
 """
 
 
+_DOTNET_LIBRARY = re.compile(
+    r"(System\.|Microsoft|mscorlib|netstandard|WindowsBase|Presentation|MonoGame|Mono|FNA|SharpDX|SDL|OpenTK|Silk|Newtonsoft|NVorbis|NAudio|"
+    r"ICSharpCode|SharpZipLib|Steamworks|Facepunch|Galaxy|Discord|BouncyCastle|Lidgren|0Harmony|Eluant|Open\.Nat|Pfim|Mpq|TagLib|Serilog|NLog|log4net|FuzzyLogic|ImGui)", re.I)
+
+
 async def _read_unity(source: Path, out: Path):
     async for text in _tool("AssetRipper"):
         yield text
@@ -446,9 +451,18 @@ async def _read_game(engine: str, source: Path, out: Path):
         async for text in _tool(".NET", "ILSpy"):
             yield text
         dotnet = _find(".NET", "dotnet.exe" if rea.WINDOWS else "dotnet")
-        async for text in _run("Reading the game's code...", dotnet, _find("ILSpy", "**/ilspycmd.dll"), "--nested-directories",
-                               "-p", "-o", out, source, env={"DOTNET_ROOT": str(dotnet.parent)}):
-            yield text
+        # The program is often only a launcher, with the game in the libraries next to it.
+        parts = [source, *(p for p in sorted(source.parent.glob("*.dll")) if p != source and not _DOTNET_LIBRARY.match(p.name) and _is_dotnet(p))]
+        for part in parts:
+            target = out / part.stem
+            target.mkdir(exist_ok=True)
+            try:
+                async for text in _run(f"Reading {part.name}...", dotnet, _find("ILSpy", "**/ilspycmd.dll"), "--nested-directories",
+                                       "-p", "-o", target, part, env={"DOTNET_ROOT": str(dotnet.parent)}):
+                    yield text
+            except CannotRead:
+                if len(parts) == 1:
+                    raise
     elif engine == "machine code":
         async for text in _tool("Java", "Ghidra"):
             yield text
@@ -457,7 +471,7 @@ async def _read_game(engine: str, source: Path, out: Path):
             launcher = _find("Ghidra", "**/Framework/Utility/lib/Utility.jar")
             async for text in _run("Working the code out from the program itself. A large game takes hours...", _java(), "-Xmx4G",
                                    "-XX:+IgnoreUnrecognizedVMOptions", "-Djava.system.class.loader=ghidra.GhidraClassLoader",
-                                   "-Djava.awt.headless=true", "-cp", launcher, "ghidra.GhidraLauncher",
+                                   "-Djava.awt.headless=true", "-cp", launcher, "ghidra.Ghidra",
                                    "ghidra.app.util.headless.AnalyzeHeadless", work, "game", "-import", source,
                                    "-scriptPath", work, "-postScript", "ExportGame.java", out, "-deleteProject"):
                 yield text
@@ -492,7 +506,7 @@ def _copy_plain(engine: str, source: Path, out: Path):
 _CODE = {".gd", ".tscn", ".tres", ".godot", ".cs", ".gml", ".as", ".java", ".c", ".lua", ".js", ".mjs", ".json", ".html", ".rpy", ".xml", ".ini", ".csv", ".txt"}
 _LIBRARY = re.compile(
     r"(^|/)(node_modules|addons|\.godot|\.autoconverted|Packages|ProjectSettings|Properties|jre|kotlinx?|androidx?|okhttp3?|org/(lwjgl|json|apache|intellij)|"
-    r"com/(google|unity3d|badlogic|facebook|android)|(Unity|TextMesh|TMPro|Newtonsoft|DOTween|Mirror|FMOD|Steamworks|Cinemachine|System|Mono|netstandard|mscorlib)[\w.-]*)/|"
+    r"com/(google|unity3d|badlogic|facebook|android|jcraft|sun|jogamp)|(Unity|TextMesh|TMPro|Newtonsoft|DOTween|Mirror|FMOD|Steamworks|Cinemachine|System|Mono|netstandard|mscorlib)[\w.-]*)/|"
     r"(phaser|pixi|three|jquery|babylon|howler|matter|box2d|lodash|react)[\w.-]*\.js$|(^|/)rpg_|rmmz_|licen[sc]e|readme|changelog|\.min\.css|/locale/|/strings?\.", re.I)
 _FIRST = re.compile(r"player|hero|enem|weapon|bullet|level|world|game|control|physic|move|boss|item|spawn|score|wave|config|const|global|rule|ai\b|damage|map|car|board|piece|main", re.I)
 _LAST = re.compile(r"menu|setting|option|credit|localiz|language|achiev|analytic|\bads?\b|debug|test|save|editor|network|audio|sound|font|texts\.txt", re.I)
@@ -767,5 +781,5 @@ async def study_game(req: StudyGameRequest):
             problem = problem or str(e)
         text = "\n\n".join(design)
         (folder / "DESIGN.md").write_text(f"# How {req.name} works\n\n{text}\n", encoding="utf-8")
-        yield {"done": True, "design": text[:room], "read": read, "parts": len(parts), "problem": problem}
+        yield {"done": True, "design": text[:most], "read": read, "parts": len(parts), "problem": problem}
     return rea._ndjson(events())
