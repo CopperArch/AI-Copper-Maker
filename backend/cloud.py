@@ -586,14 +586,17 @@ def _messages_for_cloud(messages: list, slim: bool = False) -> list:
     the actual result missing, breaking anything past a single tool call.
 
     `slim=True` (used only by the agent loop, where multi-turn tool sessions
-    balloon fastest) stubs out every tool result except the last 4 — paying
+    balloon fastest) stubs out every tool result except the last 4 to 9 — paying
     for a 40k-token npm log AGAIN on every subsequent turn is pure waste
     once the model has already reacted to it; the recent ones it may still
     be reasoning over stay verbatim. This is the same history-squashing
-    trick the top-tier agents use to keep paid-model context lean."""
+    trick the top-tier agents use to keep paid-model context lean. The
+    border moves six results at a time: moving it every turn would change the
+    start of the conversation every turn, and providers charge a fraction for
+    a start they have seen before."""
     out = []
     tool_indices = [i for i, m in enumerate(messages) if m["role"] == "tool"]
-    keep = set(tool_indices[-4:]) if slim else set()
+    keep = set(tool_indices[max(0, len(tool_indices) - 4) // 6 * 6:]) if slim else set()
     for i, m in enumerate(messages):
         if m["role"] not in ("user", "assistant", "tool"):
             continue

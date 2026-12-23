@@ -64,6 +64,41 @@ class AgentCoreTests(unittest.TestCase):
         self.assertNotIn("run tools", instructions)
         self.assertIn("run_command", instructions)
 
+    def test_instructions_stay_short(self):
+        self.assertLess(len(agent._agent_tool_instructions()), 6000)
+
+    def test_a_long_file_is_read_in_parts(self):
+        text = "".join(f"line {n}\n" for n in range(1, 3001))
+        seen, start = "", 1
+        while start:
+            part = agent_tools._part_of_file(text, start, None)
+            self.assertLess(len(part), 8000)
+            head, _, body = part.partition("\n")
+            seen += body
+            start = int(head.split("start_line=")[1].rstrip("]")) if "start_line=" in head else 0
+        self.assertEqual(seen, text)
+        self.assertEqual(agent_tools._part_of_file(text, 5, 2), "[lines 5-6 of 3000; read on with start_line=7]\nline 5\nline 6\n")
+        self.assertEqual(agent_tools._part_of_file("short\n", None, None), "short\n")
+        self.assertIn("only 1 lines", agent_tools._part_of_file("short\n", 9, None))
+
+    def test_commands_stay_as_they_are_without_rtk(self):
+        with patch.object(agent_tools.shutil, "which", return_value=None):
+            self.assertEqual(asyncio.run(agent_tools._shorter_output("git log")), "git log")
+        with patch.object(agent_tools.shutil, "which", return_value="rtk"), \
+                patch.object(agent_tools.asyncio, "create_subprocess_exec", side_effect=AssertionError("must not run")):
+            self.assertEqual(asyncio.run(agent_tools._shorter_output("python -m pytest -q")), "python -m pytest -q")
+
+    def test_old_tool_results_are_dropped_in_steps(self):
+        def sent(n):
+            conv = [m for i in range(n) for m in ({"role": "assistant", "content": f"call {i}"}, {"role": "tool", "content": f"result {i}"})]
+            return [m["content"] for m in cloud._messages_for_cloud(conv, slim=True)]
+        changed = 0
+        for n in range(1, 40):
+            before, after = sent(n), sent(n + 1)
+            self.assertTrue(n < 4 or 4 <= sum(c.startswith("result") for c in after) <= 9)
+            changed += after[:len(before)] != before
+        self.assertLessEqual(changed, 7)
+
     def test_search_accepts_mounted_drive_absolute_paths(self):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as mounted:
             # GitHub's Windows machines name the temp folder in its short form (RUNNER~1).

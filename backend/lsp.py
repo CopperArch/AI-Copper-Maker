@@ -1,11 +1,17 @@
 """Language servers: checks files the agent has edited."""
 import asyncio
+import gzip
 import json
 import os
+import platform
 import re
 import shutil
+import sys
+import tarfile
 import time
+import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 
 import httpx
 from fastapi import APIRouter
@@ -13,10 +19,42 @@ from pydantic import BaseModel
 
 import core
 import files_api
+import rea
 from http_util import http_client
-from procs import kill_tree
+from procs import kill_tree, spawn, stream_output
 
 router = APIRouter()
+
+# What "Install the missing ones" fetches. The Docker image brings its own.
+HOME = core.REPO_DIR / "vendor" / "language-servers"
+NPM_PACKAGES = ("typescript-language-server@6.0.1", "typescript@6.0.3", "bash-language-server@5.8.1")
+PIP_PACKAGES = {"clangd": "clangd==22.1.1", "shellcheck": "shellcheck-py==0.12.0.1"}
+RUST_ANALYZER = "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-21/rust-analyzer-"
+RUST_ANALYZER_BUILDS = {
+    "windows-x64": ("x86_64-pc-windows-msvc.zip", "7017954a289487bf62a7d72a95f122ad70278a24bbbb8914b30492bb73ab7138"),
+    "windows-arm64": ("aarch64-pc-windows-msvc.zip", "2ef63798abd7aa687d9db8a049c98f586855e393780ae67117e26878d2eedbac"),
+    "linux-x64": ("x86_64-unknown-linux-gnu.gz", "bd94a6cf8f3487179a19b5d3f398670ea21054b0e27c75ca69fae6f2dbd6c84c"),
+    "linux-arm64": ("aarch64-unknown-linux-gnu.gz", "4f541d0f7a0d2960bceb84429d4bf572ae50bc5aca9dc05034cb5529e3ab257d"),
+    "mac-x64": ("x86_64-apple-darwin.gz", "fab6a5fbfcfd6acfd5367de920f25b2cc48a2be6fb20eb3e6a15afdd1db04bd1"),
+    "mac-arm64": ("aarch64-apple-darwin.gz", "eb71f5344cb3ab3c91ebd392390388d829c82fe2629a421871cc7247534aad7d"),
+}
+# Shortens the output of commands before a model reads it, see agent_tools._shorter_output.
+RTK = "https://github.com/rtk-ai/rtk/releases/download/v1.4.0/rtk-oss-"
+RTK_BUILDS = {
+    "windows-x64": ("x86_64-pc-windows-msvc.zip", "21b784caca5ade58b7db59ef91cd57d6ba453fe16f4416d47351526b0f65ae37"),
+    "linux-x64": ("x86_64-unknown-linux-musl.tar.gz", "73a40ba6c7a1c4d2dc92f59976dfb043203e52d714d20efc906297a254a7a838"),
+    "linux-arm64": ("aarch64-unknown-linux-musl.tar.gz", "0e36be83aaffe3e7d035547b5c7bd496c27c9b1d0956353ed47fcae39f9f3f08"),
+    "mac-x64": ("x86_64-apple-darwin.tar.gz", "30c5fb9f9a72008fc0b66788035157cce4d8ff27e8d48bc52ce135fdcc5a615e"),
+    "mac-arm64": ("aarch64-apple-darwin.tar.gz", "a8914701b8b7406924b48f2427e819c79fc6e0a56c7f4ef871301cf4fe1b56cc"),
+}
+WINDOWS = platform.system() == "Windows"
+_installing = asyncio.Lock()
+
+# pylsp sits next to the app's own Python, which nothing puts on the PATH.
+# Last, so that whatever the person installed themselves is used first.
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", ""), *map(str, (
+    Path(sys.executable).parent, HOME / "bin", HOME / "node_modules" / ".bin", HOME / "node" / ("" if WINDOWS else "bin"),
+    HOME / "clangd" / "clangd" / "data" / "bin", HOME / "shellcheck" / "bin"))])
 
 # ── LSP integration (opencode-style) ─────────────────────────────────────────
 # Language servers give the agent real compiler/type feedback on the files it
@@ -29,14 +67,10 @@ router = APIRouter()
 # "extensions": [".x"]}}). One deliberate difference: opencode ships LSP off
 # by default; this app defaults it ON (set "lsp": false to disable).
 
-# LSP servers run inside THIS container, so every one of them is baked into
-# the Docker image at pinned versions (see Dockerfile): OS packages
-# (nodejs, clangd), pinned npm globals, pinned pip (python-lsp-server) and a
-# pinned standalone rust-analyzer binary. "requires" lists the FULL chain of
-# executables that must exist before the server can be called available —
-# for the npm-based servers that includes the node runtime itself. Status
-# never claims "available" on the faith that something could be fetched at
-# runtime: no npx -y, no runtime downloads.
+# "requires" lists the FULL chain of executables that must exist before a
+# server can be called available: for the npm-based servers that includes the
+# node runtime itself. Nothing is downloaded behind the person's back: only
+# the installer and the button in the Models tab do that (_install below).
 LSP_BUILTINS = {
     "rust":       {"command": ["rust-analyzer"], "requires": ["rust-analyzer"],
                     "extensions": [".rs"]},
@@ -123,8 +157,7 @@ class _LspClient:
         }
         if self.initialization:
             params["initializationOptions"] = self.initialization
-        # All LSP servers are baked into the image (no runtime downloads), so
-        # this only needs to cover a slow first spawn on a loaded machine.
+        # Long enough for a slow first spawn on a loaded machine.
         await self._request("initialize", params, timeout=60)
         self._notify("initialized", {})
         return self
@@ -148,6 +181,11 @@ class _LspClient:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    @staticmethod
+    def _key(uri: str) -> str:
+        """Servers write c%3A or c: where we write C:."""
+        return unquote(uri).lower() if WINDOWS else unquote(uri)
+
     async def _read_loop(self):
         try:
             while True:
@@ -170,8 +208,8 @@ class _LspClient:
                         fut.set_result(msg)
                 elif msg.get("method") == "textDocument/publishDiagnostics":
                     params = msg.get("params") or {}
-                    uri = params.get("uri")
-                    if uri:
+                    if params.get("uri"):
+                        uri = self._key(params["uri"])
                         self.diagnostics[uri] = params.get("diagnostics") or []
                         ev = self._events.get(uri)
                         if ev is None:
@@ -201,6 +239,7 @@ class _LspClient:
             })
 
     async def wait_diagnostics(self, uri, timeout=4.0):
+        uri = self._key(uri)
         ev = self._events.get(uri)
         if ev is None:
             ev = asyncio.Event()
@@ -288,9 +327,8 @@ async def _lsp_feedback_for_path(path_str: str) -> str:
 @router.get("/api/lsp/status")
 async def lsp_status():
     """Authoritative LSP availability. "available" means every executable in
-    the server's chain (node for the npm-based ones) exists in THIS
-    container right now — the LSP servers run here, so that is the whole
-    environment. A present chain that failed to start is "error" with the
+    the server's chain (node for the npm-based ones) exists where the
+    app runs right now. A present chain that failed to start is "error" with the
     reason; a live client is "running". No state claims something that
     would still have to be downloaded or installed first."""
     registry = _lsp_registry()
@@ -432,11 +470,9 @@ async def lsp_check(req: LspCheckRequest):
     return {"ok": all(r["ok"] for r in results), "servers": results}
 
 
-# Every LSP server ships inside the Docker image at a pinned version (see
-# Dockerfile), installed at build time — this app never installs or updates
-# them at runtime. _check_lsp_updates compares the installed version against
+# The versions are pinned, here and in the Dockerfile. _check_lsp_updates compares the installed version against
 # each upstream's published latest, so the UI can flag "a newer version
-# exists; rebuild the image to pick it up". The version-source per server:
+# exists". The version-source per server:
 LSP_UPDATE_SOURCES = {
     # rust-analyzer's own releases are date-tagged on GitHub (e.g. "2026-09-14"),
     # not semver — `rust-analyzer --version` prints
@@ -519,3 +555,117 @@ async def lsp_staleness():
         except Exception:
             pass
     return {"checked_at": None, "servers": []}
+
+
+# ── Installing them ───────────────────────────────────────────────────────────
+
+async def _run(*argv):
+    HOME.mkdir(parents=True, exist_ok=True)
+    proc = await spawn(*_resolved_command(list(argv)), cwd=str(HOME), stdin=asyncio.subprocess.DEVNULL,
+                       stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    output = ""
+    async for _, text in stream_output(proc, 900):
+        output = (output + text)[-600:]
+    if proc.returncode:
+        raise RuntimeError(output.strip() or f"{Path(argv[0]).name} gave no reason")
+
+
+async def _get_node():
+    system, arch = rea._platform()
+    async with http_client(timeout=60, follow_redirects=True) as client:
+        url, sha256 = await rea._node_download(client, system, "arm64" if platform.machine().lower() in ("arm64", "aarch64") else arch)
+        async for _ in rea._download(client, url, sha256, HOME / "node.download"):
+            pass
+    await asyncio.to_thread(rea._unpack, HOME / "node.download", HOME / "node")
+
+
+async def _get_npm_packages():
+    await _run("npm", "install", "--prefix", str(HOME), "--ignore-scripts", "--no-audit", "--no-fund", *NPM_PACKAGES)
+
+
+async def _get_pip_package(name: str):
+    # There is no ShellCheck for Windows on ARM, which runs the x64 one.
+    x64 = ["--platform", "win_amd64", "--only-binary=:all:"] if (
+        name == "shellcheck" and WINDOWS and platform.machine().lower() == "arm64") else []
+    await _run(sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-deps", "--upgrade",
+               "--target", str(HOME / name), *x64, PIP_PACKAGES[name])
+
+
+async def _get_rust_analyzer():
+    system, arch = rea._platform()
+    build, sha256 = RUST_ANALYZER_BUILDS[f"{system}-{'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else arch}"]
+    archive, folder = HOME / "rust-analyzer.download", HOME / "bin"
+    async with http_client(timeout=60, follow_redirects=True) as client:
+        async for _ in rea._download(client, RUST_ANALYZER + build, sha256, archive):
+            pass
+    folder.mkdir(exist_ok=True)
+    if build.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            z.extract("rust-analyzer.exe", folder)
+    else:
+        program = folder / "rust-analyzer"
+        with gzip.open(archive) as packed, program.open("wb") as out:
+            shutil.copyfileobj(packed, out)
+        program.chmod(0o755)
+    archive.unlink()
+
+
+async def _get_rtk():
+    build, sha256 = RTK_BUILDS["-".join(rea._platform())]
+    archive, folder = HOME / "rtk.download", HOME / "bin"
+    async with http_client(timeout=60, follow_redirects=True) as client:
+        async for _ in rea._download(client, RTK + build, sha256, archive):
+            pass
+    folder.mkdir(exist_ok=True)
+    if build.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            z.extract("rtk.exe", folder)
+    else:
+        with tarfile.open(archive) as t:
+            program = next(m for m in t if m.isfile() and Path(m.name).name == "rtk")
+            (folder / "rtk").write_bytes(t.extractfile(program).read())
+        (folder / "rtk").chmod(0o755)
+    archive.unlink()
+
+
+async def _install():
+    """Fetches what is missing, one after another. One that fails does not stop the rest."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    steps = [("Node.js", ("node", "npm"), _get_node),
+             ("TypeScript, JavaScript and Bash", ("typescript-language-server", "bash-language-server"), _get_npm_packages),
+             ("ShellCheck", ("shellcheck",), lambda: _get_pip_package("shellcheck")),
+             ("C and C++", ("clangd",), lambda: _get_pip_package("clangd")),
+             ("Rust", ("rust-analyzer",), _get_rust_analyzer),
+             ("RTK, which saves tokens", ("rtk",), _get_rtk)]
+    failed = []
+    for label, programs, get in steps:
+        if all(shutil.which(p) for p in programs):
+            continue
+        yield {"text": f"Installing {label}..."}
+        try:
+            if rea._platform() is None:
+                raise RuntimeError("there is no build for this computer")
+            await get()
+        except Exception as e:
+            failed.append(f"{label}: {str(e) or type(e).__name__}")
+    _lsp_last_errors.clear()
+    if failed:
+        yield {"error": "Could not install " + "; ".join(failed)}
+    else:
+        yield {"text": "Everything is installed."}
+
+
+@router.post("/api/lsp/install")
+async def lsp_install():
+    async def events():
+        async with _installing:
+            async for event in _install():
+                yield event
+    return rea._ndjson(events())
+
+
+if __name__ == "__main__":  # the installers run this
+    async def main():
+        async for event in _install():
+            print(event.get("text") or event["error"], flush=True)
+    asyncio.run(main())

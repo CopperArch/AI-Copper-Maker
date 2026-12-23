@@ -1,11 +1,13 @@
 """Email accounts, Google sign-in, messages, drafts and contacts."""
 import asyncio
 import base64
+import hashlib
 import html
 import imaplib
 import json
 import os
 import re
+import secrets
 import smtplib
 import ssl
 import time
@@ -19,7 +21,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel
 
 import cloud
@@ -243,6 +245,148 @@ async def _google_access_token(google_account_id: str) -> str:
             raise RuntimeError(f"Google token refresh failed: {r.text[:300]}")
         return r.json()["access_token"]
 
+
+# ── Microsoft Sign-In (Outlook, Hotmail, Live, Microsoft 365) ─────────────────
+# Microsoft takes no passwords from mail programs. An app on somebody's own
+# computer cannot keep a secret, so it only has a client ID and proves with
+# PKCE that the answer is for itself.
+
+MICROSOFT_OAUTH_FILE = core.REPO_DIR / "microsoft_oauth.json"
+# The ID of this app at Microsoft. Not a secret: whoever publishes the app can
+# put theirs here, and nobody else has to register anything.
+MICROSOFT_CLIENT_ID = ""
+MICROSOFT_URL = "https://login.microsoftonline.com/common/oauth2/v2.0"
+MICROSOFT_SCOPES = ("openid email profile offline_access "
+                    "https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send")
+
+
+def _load_microsoft() -> dict:
+    try:
+        return json.loads(MICROSOFT_OAUTH_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_microsoft(data: dict):
+    MICROSOFT_OAUTH_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
+    try:
+        os.chmod(MICROSOFT_OAUTH_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def _microsoft_client_id() -> str:
+    return _load_microsoft().get("client_id") or MICROSOFT_CLIENT_ID
+
+
+def _microsoft_redirect(request: Request) -> str:
+    # Microsoft allows plain http for the name localhost only.
+    return f"http://localhost:{request.url.port or 80}/api/oauth/microsoft/callback"
+
+
+def _sign_in_page(message: str, done: bool = False) -> HTMLResponse:
+    return HTMLResponse(f"<!DOCTYPE html><title>Microsoft sign-in</title><body style='font:16px sans-serif;padding:2em'>"
+                        f"<p>{html.escape(message)}</p><p>You can close this window.</p>"
+                        + ("<script>window.close()</script>" if done else ""))
+
+
+class MicrosoftConfig(BaseModel):
+    client_id: str
+
+
+@router.get("/api/oauth/microsoft/config")
+async def microsoft_config(request: Request):
+    return {"configured": bool(_microsoft_client_id()), "redirect_uri": _microsoft_redirect(request)}
+
+
+@router.post("/api/oauth/microsoft/config")
+async def set_microsoft_config(cfg: MicrosoftConfig):
+    client_id = cfg.client_id.strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", client_id):
+        raise HTTPException(400, "That is not an Application (client) ID. It looks like 1a2b3c4d-1234-1234-1234-1a2b3c4d5e6f.")
+    _save_microsoft({**_load_microsoft(), "client_id": client_id})
+    return {"ok": True}
+
+
+@router.get("/api/oauth/microsoft/login")
+async def microsoft_login(request: Request):
+    client_id = _microsoft_client_id()
+    if not client_id:
+        return _sign_in_page("Microsoft sign-in is not set up yet. Press \"Microsoft setup\" in the app first.")
+    _sweep_oauth_temp()
+    state, verifier = uuid.uuid4().hex, secrets.token_urlsafe(48)
+    _OAUTH_STATE[state] = {"created": time.time(), "verifier": verifier}
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    return RedirectResponse(f"{MICROSOFT_URL}/authorize?" + str(httpx.QueryParams({
+        "client_id": client_id, "response_type": "code", "redirect_uri": _microsoft_redirect(request),
+        "scope": MICROSOFT_SCOPES, "state": state, "prompt": "select_account",
+        "code_challenge": challenge, "code_challenge_method": "S256"})))
+
+
+@router.get("/api/oauth/microsoft/callback")
+async def microsoft_callback(request: Request, code: str = "", state: str = "", error: str = "", error_description: str = ""):
+    started = _OAUTH_STATE.pop(state, None)
+    if not started or "verifier" not in started:
+        return _sign_in_page("That sign-in has expired. Please try again.")
+    if error or not code:
+        return _sign_in_page(f"Microsoft did not sign you in: {error_description or error or 'no reason given'}")
+    async with http_client(timeout=15) as client:
+        r = await client.post(f"{MICROSOFT_URL}/token", data={
+            "client_id": _microsoft_client_id(), "grant_type": "authorization_code", "code": code,
+            "redirect_uri": _microsoft_redirect(request), "code_verifier": started["verifier"], "scope": MICROSOFT_SCOPES})
+    tokens = {}
+    try:
+        tokens = r.json()
+        refresh_token = tokens["refresh_token"]
+        # Straight from Microsoft over TLS, so its signature need not be checked.
+        payload = tokens["id_token"].split(".")[1]
+        who = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        address = who.get("email") or who["preferred_username"]
+    except (ValueError, KeyError, IndexError):
+        reason = tokens.get("error_description", "") if r.status_code != 200 else ""
+        return _sign_in_page(f"Microsoft did not sign you in. {reason[:300]}")
+
+    data = _load_microsoft()
+    data.setdefault("tokens", {})[address] = refresh_token
+    _save_microsoft(data)
+    accounts = [a for a in core._load_json_list(core.EMAIL_ACCOUNTS_FILE)
+                if not (a.get("email") == address and a.get("provider") == "outlook")]
+    accounts.append({
+        "id": uuid.uuid4().hex[:12], "label": f"{address} (Microsoft Sign-In)", "email": address, "username": address,
+        **{k: v for k, v in EMAIL_PROVIDERS["outlook"].items() if k.startswith(("imap", "smtp"))},
+        "provider": "outlook", "auth": "oauth", "app_password": ""})
+    core._save_json_list(core.EMAIL_ACCOUNTS_FILE, accounts)
+    return _sign_in_page(f"Signed in as {address}.", done=True)
+
+
+async def _microsoft_access_token(address: str) -> str:
+    data = _load_microsoft()
+    refresh_token = data.get("tokens", {}).get(address)
+    if not refresh_token:
+        raise RuntimeError("Please sign in with Microsoft again.")
+    async with http_client(timeout=15) as client:
+        r = await client.post(f"{MICROSOFT_URL}/token", data={
+            "client_id": _microsoft_client_id(), "grant_type": "refresh_token",
+            "refresh_token": refresh_token, "scope": MICROSOFT_SCOPES})
+    if r.status_code != 200:
+        raise RuntimeError("Microsoft has ended this sign-in. Please sign in with Microsoft again.")
+    tokens = r.json()
+    if tokens.get("refresh_token"):  # each use gives a new one, and the old one runs out
+        data = _load_microsoft()
+        data.setdefault("tokens", {})[address] = tokens["refresh_token"]
+        _save_microsoft(data)
+    return tokens["access_token"]
+
+
+async def _access_token(account: dict) -> str:
+    """What a signed-in account logs in with; empty for one with a password."""
+    if account.get("auth") != "oauth":
+        return ""
+    if account.get("provider") == "outlook":
+        return await _microsoft_access_token(account["email"])
+    return await _google_access_token(account["google_account_id"])
+
+
 # Provider presets covering the most common mail/calendar suppliers via the
 # standard IMAP/SMTP/CalDAV protocols (app-password auth — no OAuth app
 # registration required). "custom" covers any other standards-compliant
@@ -252,9 +396,9 @@ async def _google_access_token(google_account_id: str) -> str:
 # calendar app) without needing per-provider write access.
 
 EMAIL_PROVIDERS = {
-    "gmail":    {"label": "Gmail",                      "imap_host": "imap.gmail.com",        "imap_port": 993, "smtp_host": "smtp.gmail.com",      "smtp_port": 587, "smtp_ssl": False, "note": "Requires a Google App Password (Google Account > Security > 2-Step Verification > App passwords)."},
-    "outlook":  {"label": "Outlook / Office 365",       "imap_host": "outlook.office365.com", "imap_port": 993, "smtp_host": "smtp.office365.com",  "smtp_port": 587, "smtp_ssl": False, "note": "Not available: Microsoft no longer accepts passwords or app passwords from other apps, only its own sign-in, which this app does not have yet."},
-    "yahoo":    {"label": "Yahoo Mail",                 "imap_host": "imap.mail.yahoo.com",   "imap_port": 993, "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app password in Yahoo Account Security."},
+    "gmail":    {"label": "Gmail",                      "imap_host": "imap.gmail.com",        "imap_port": 993, "smtp_host": "smtp.gmail.com",      "smtp_port": 587, "smtp_ssl": False, "key_url": "https://myaccount.google.com/apppasswords", "note": "Google wants an app password instead of your normal one (2-Step Verification must be on), or use \"Sign in with Google\" above."},
+    "outlook":  {"label": "Outlook / Hotmail / Microsoft 365", "imap_host": "outlook.office365.com", "imap_port": 993, "smtp_host": "smtp.office365.com",  "smtp_port": 587, "smtp_ssl": False, "note": "Press \"Sign in with Microsoft\" above. Microsoft does not accept passwords from mail programs."},
+    "yahoo":    {"label": "Yahoo Mail",                 "imap_host": "imap.mail.yahoo.com",   "imap_port": 993, "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 587, "smtp_ssl": False, "key_url": "https://login.yahoo.com/account/security/app-passwords", "note": "Yahoo wants an app password instead of your normal one."},
     "icloud":   {"label": "iCloud Mail",                "imap_host": "imap.mail.me.com",      "imap_port": 993, "smtp_host": "smtp.mail.me.com",    "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app-specific password at appleid.apple.com."},
     "fastmail": {"label": "Fastmail",                   "imap_host": "imap.fastmail.com",     "imap_port": 993, "smtp_host": "smtp.fastmail.com",   "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app password in Fastmail Settings > Password & Security."},
     "zoho":     {"label": "Zoho Mail",                  "imap_host": "imap.zoho.com",         "imap_port": 993, "smtp_host": "smtp.zoho.com",       "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app-specific password in Zoho Account Security."},
@@ -268,13 +412,20 @@ EMAIL_PROVIDERS = {
 _EMAIL_DOMAIN_MAP = {
     "gmail.com": "gmail", "googlemail.com": "gmail",
     "outlook.com": "outlook", "hotmail.com": "outlook", "live.com": "outlook", "msn.com": "outlook",
-    "yahoo.com": "yahoo", "yahoo.co.uk": "yahoo",
+    "yahoo.com": "yahoo", "ymail.com": "yahoo", "rocketmail.com": "yahoo",
     "icloud.com": "icloud", "me.com": "icloud", "mac.com": "icloud",
     "fastmail.com": "fastmail", "fastmail.fm": "fastmail",
     "zoho.com": "zoho",
     "aol.com": "aol",
     "gmx.com": "gmx", "gmx.net": "gmx",
 }
+
+def _known_provider(domain: str) -> str | None:
+    """Also the many country versions, such as hotmail.co.uk and yahoo.fr."""
+    family = {"hotmail": "outlook", "outlook": "outlook", "live": "outlook", "yahoo": "yahoo"}
+    name, _, ending = domain.partition(".")
+    return _EMAIL_DOMAIN_MAP.get(domain) or (family.get(name) if re.fullmatch(r"(com?\.)?[a-z]{2}|com", ending) else None)
+
 
 def _parse_autoconfig_xml(xml_text: str) -> dict | None:
     """Parses a Mozilla autoconfig (config-v1.1.xml) document — the same
@@ -324,8 +475,8 @@ async def email_autoconfig(email: str):
     domain = email.rsplit("@", 1)[-1].lower().strip()
     if not domain:
         raise HTTPException(400, "Not a valid email address")
-    if domain in _EMAIL_DOMAIN_MAP:
-        key = _EMAIL_DOMAIN_MAP[domain]
+    key = _known_provider(domain)
+    if key:
         return {"provider": key, **{k: v for k, v in EMAIL_PROVIDERS[key].items() if k != "label"}}
     found = await _autoconfig_lookup(domain)
     if found:
@@ -596,7 +747,7 @@ def _imap_fetch(account: dict, folder: str, limit: int, access_token: str = "") 
 async def get_email_messages(account_id: str, folder: str = "INBOX", limit: int = 25):
     account = _get_email_account(account_id)
     try:
-        access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
+        access_token = await _access_token(account)
         messages = await asyncio.to_thread(_imap_fetch, account, folder, limit, access_token)
         _harvest_contacts(messages)
         return {"messages": messages}
@@ -674,7 +825,7 @@ def _imap_list_folders(account: dict, access_token: str = "") -> list:
 async def get_email_folders(account_id: str):
     account = _get_email_account(account_id)
     try:
-        access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
+        access_token = await _access_token(account)
         folders = await asyncio.to_thread(_imap_list_folders, account, access_token)
         return {"folders": folders}
     except Exception as e:
@@ -691,7 +842,7 @@ def _imap_delete(account: dict, folder: str, uid: str, access_token: str = ""):
 async def delete_email_message(account_id: str, uid: str, folder: str = "INBOX"):
     account = _get_email_account(account_id)
     try:
-        access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
+        access_token = await _access_token(account)
         await asyncio.to_thread(_imap_delete, account, folder, uid, access_token)
         return {"ok": True}
     except Exception as e:
@@ -708,7 +859,7 @@ def _imap_mark_read(account: dict, folder: str, uid: str, access_token: str = ""
 async def mark_email_read(account_id: str, uid: str, folder: str = "INBOX"):
     account = _get_email_account(account_id)
     try:
-        access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
+        access_token = await _access_token(account)
         await asyncio.to_thread(_imap_mark_read, account, folder, uid, access_token)
         return {"ok": True}
     except Exception as e:
@@ -751,7 +902,7 @@ def _imap_archive(account: dict, folder: str, uid: str, access_token: str = "") 
 async def archive_email_message(account_id: str, uid: str, folder: str = "INBOX"):
     account = _get_email_account(account_id)
     try:
-        access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
+        access_token = await _access_token(account)
         target = await asyncio.to_thread(_imap_archive, account, folder, uid, access_token)
         return {"ok": True, "archived_to": target}
     except ValueError as e:
@@ -777,7 +928,7 @@ def _imap_empty_folder(account: dict, folder: str, access_token: str = "") -> in
 async def empty_email_folder(account_id: str, folder: str):
     account = _get_email_account(account_id)
     try:
-        access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
+        access_token = await _access_token(account)
         count = await asyncio.to_thread(_imap_empty_folder, account, folder, access_token)
         return {"ok": True, "deleted": count}
     except Exception as e:
@@ -805,7 +956,7 @@ def _imap_count_new(account: dict, seen: str | None, access_token: str = "") -> 
 async def _check_new_mail():
     async def check(account: dict):
         try:
-            access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
+            access_token = await _access_token(account)
             return await asyncio.to_thread(_imap_count_new, account, account.get("mail_seen"), access_token)
         except Exception:
             return 0, None  # one broken account shouldn't stop the others
@@ -892,7 +1043,7 @@ async def send_email(req: SendEmailRequest):
     # endpoint automatically. Reply drafting (above) never reaches this path
     # on its own; the frontend requires the user to pick a draft and click Send.
     account = _get_email_account(req.account_id)
-    access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
+    access_token = await _access_token(account)
 
     def _send():
         msg = StdEmailMessage()
@@ -931,6 +1082,9 @@ async def send_email(req: SendEmailRequest):
         await asyncio.to_thread(_send)
         return {"ok": True}
     except Exception as e:
+        if "SmtpClientAuthentication is disabled" in str(e):
+            raise HTTPException(502, "Microsoft has switched off sending from other mail programs for this mailbox. Reading works. "
+                                     "To send, switch on SMTP AUTH in its Outlook settings, or ask Microsoft or your administrator.")
         raise HTTPException(502, f"SMTP error: {e}")
 
 

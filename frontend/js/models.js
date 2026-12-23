@@ -511,6 +511,20 @@ async function lspTest(name, btn) {
   }, 6000);
 }
 
+async function installLsp() {
+  const btn = document.getElementById('lsp-install');
+  const status = document.getElementById('lsp-install-status');
+  btn.disabled = true;
+  try {
+    const res = await fetch(`${API}/api/lsp/install`, { method: 'POST' });
+    for await (const data of readNdjson(res)) status.textContent = data.text || data.error;
+  } catch (e) {
+    status.textContent = `Could not install them: ${e.message}`;
+  }
+  btn.disabled = false;
+  loadLspStatus();
+}
+
 async function loadLspStatus() {
   const el = document.getElementById('lsp-status-list');
   if (!el) return;
@@ -531,6 +545,7 @@ async function loadLspStatus() {
       el.innerHTML = '<span class="lsp-chip lsp-off">LSP disabled — set "lsp": true in config.json</span>';
       return;
     }
+    document.getElementById('lsp-install').style.display = d.servers.some(s => s.state === 'missing') ? '' : 'none';
     let staleByName = {};
     if (rStale) { try { for (const s of (await rStale.json()).servers || []) staleByName[s.name] = s; } catch {} }
     el.innerHTML = d.servers.map(s => {

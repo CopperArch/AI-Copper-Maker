@@ -20,6 +20,17 @@ Free software under the [GNU General Public License 3.0](LICENSE): use it, chang
 - **Get a key** — every provider's name and button open the page where that provider hands out keys.
 - **Busy models no longer stop you** — when a free model is overloaded, other free ones are tried and the answer says which one replied. Claude is asked again when it is busy, and errors are shown in plain words.
 
+### Fewer tokens
+- **A third of the tokens for the same agent task** — in one comparison with the same free model, 23,000 instead of 68,000. The instructions sent with every step are a quarter of their old length, long files are read in parts, and old results are dropped in a way that keeps the provider's cheaper cached price.
+- **Shorter command output** — [RTK](https://github.com/rtk-ai/rtk) (Apache-2.0) leaves out what the model does not need.
+
+### Checks for the code it writes
+- **Install language servers with one button** — in the Models tab, for TypeScript, JavaScript, Python, C, C++, Bash and Rust, together with RTK. They go into the app's own folder. On Windows, mistakes in TypeScript and JavaScript are now really reported.
+
+### Email
+- **Sign in with Microsoft** — for Outlook, Hotmail, Live and Microsoft 365. It needs a free, one-time registration at Microsoft, explained in the app.
+- **Yahoo and Gmail** — a link opens the page where you get the app password. Country addresses such as hotmail.co.uk and yahoo.fr are recognised.
+
 ### Make a game like one you enjoy
 - **Just ask** — type *make me a game like …* in the chat. You get an original game of that kind, with its own name, characters, art, levels and music.
 - **Reads a game you have** — pick an installed game (Steam, Epic, GOG, itch), or give its folder or file, in Generate Project. The app sees what the game was made with, fetches the right open-source tool and reads its code. The model writes design notes about how that kind of game works, saved as `DESIGN.md`, and builds a new game with them. If a free model reaches its daily limit, generate again later and it carries on.

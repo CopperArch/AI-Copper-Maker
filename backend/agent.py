@@ -227,72 +227,30 @@ def _extract_tool_call(response_text: str) -> tuple:
     return None, None
 
 
-def _install_and_elevation_guidance() -> str:
-    """Built from HOST_ENV, probed once at startup (see _detect_environment) —
-    so the same agent prompt gives correct, OS-appropriate advice whether this
-    is running on this atomic-Linux dev machine, a plain Linux box, macOS, or
-    Windows, instead of hardcoding assumptions from wherever it happened to
-    be written."""
+def _install_guidance() -> str:
+    """How to install software on this kind of computer (see core._detect_environment)."""
     env = core.HOST_ENV
-    pms = ", ".join(env["package_managers"]) or "none detected yet — check_command before assuming"
-    header = f"Detected environment: {env['distro'] or env['system']} ({env['system']}). Package managers found on PATH: {pms}."
-
-    if env["system"] == "Linux" and env["atomic"]:
-        body = """This is an atomic/immutable Linux (rpm-ostree-based, e.g. Bazzite/Silverblue) — `/usr` is read-only and `rpm-ostree install <pkg>` only *stages* a package; it is NOT usable until the system reboots into the new deployment, and that reboot kills your own process, ending this conversation mid-task with no memory of what you'd already done. For installing an application (a browser, an editor, most GUI or CLI tools), prefer Flatpak instead — it needs no reboot, works immediately, and (used with `--user`) needs no root at all:
-- The system-wide `flathub` remote here is filtered (uBlue/Bazzite blocks some refs from it) and, separately, isn't visible to `--user`-scope installs by default. If `flatpak install --user -y flathub <app-id>` says "No remote refs found for 'flathub'", first run `flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo` (no root needed), then retry — this exact sequence is confirmed working on this machine.
-- Find the right app id with `flatpak search <name>` before installing.
-- Only reach for `sudo rpm-ostree install` when something genuinely isn't available as a Flatpak/user-level install and truly must be layered onto the base system (a CLI tool, driver, or kernel module needed system-wide). When you do:
-  - Do any other part of the task that doesn't need the new package first, and do the rpm-ostree step last.
-  - Before running it, tell the user plainly that this step requires a reboot and you won't be able to continue automatically afterward in this same session.
-  - Use write_file to leave a short, dated note of what's done and what's pending, so a resumed/fresh conversation can pick up correctly instead of repeating work.
-  - `run_command`'s 180-second timeout only kills the client-side process — `rpm-ostree` runs through a system daemon that can keep working after that timeout fires, so "timed out and was killed" is NOT proof it failed. Re-check real state afterward (`rpm-ostree status`, `which <binary>`) before assuming failure."""
-    elif env["system"] == "Linux":
-        pm = next((p for p in ("apt", "dnf", "pacman", "zypper") if p in env["package_managers"]),
-                   env["package_managers"][0] if env["package_managers"] else "the system package manager")
-        body = f"""This is a traditional (non-atomic) Linux system — unlike an image-based distro, `sudo {pm} install <pkg>` applies immediately and does NOT need a reboot. Just install what's needed directly with the native package manager (prefix with `sudo` — see the elevation note below); Flatpak/Snap are fine fallbacks if a package isn't in the native repos, but there's no reboot workaround needed here the way an atomic distro requires."""
-    elif env["system"] == "Darwin":
-        body = """This is macOS. Prefer Homebrew (`brew install <formula>` for CLI tools, `brew install --cask <app>` for GUI apps) — it installs under the user's own account and essentially never needs root or a reboot. Only reach for something requiring an admin password (a signed .pkg/.dmg installer) when Homebrew genuinely doesn't have the package."""
-    elif env["system"] == "Windows":
-        body = """This is Windows. Prefer a per-user, no-elevation install: `winget install --scope user <id>` (search first with `winget search <name>`) or Scoop (entirely user-scoped by design, never needs elevation — bootstrap it once from https://scoop.sh if not already installed). Only fall back to a machine-wide/admin install (`winget install <id>` without --scope user, or an .exe/.msi installer that needs elevation) when no per-user option is offered for that package. Unlike an atomic Linux image, an ordinary Windows app install does not need a reboot — reboots there are mostly for OS updates, drivers, or enabling WSL/Windows features, not everyday app installs."""
-    else:
-        body = f"Running on an unrecognized OS ({env['system']}) — use check_command to find out what package manager is actually available before assuming any particular install approach."
-
-    # LM Studio-specific install guidance — the `lms` CLI is NOT
-    # available via any distro's package manager or PyPI under the
-    # name "lm-studio". The correct install is LM Studio's official
-    # installer (same on all platforms): curl -fsSL https://lmstudio.ai/install.sh | bash
-    # on Linux/macOS. This installs the `lms` binary to ~/.lmstudio/bin/.
-    # The project's setup/lmstudio-linux.sh script handles this fully
-    # including the systemd --user persistence service.
-    if env["system"] == "Linux" and env["atomic"]:
-        body += """\n\nLM Studio: install via the official installer — `curl -fsSL https://lmstudio.ai/install.sh | bash` (not `pip install lm-studio` or `dnf install lm-studio`). Run `bash setup/lmstudio-linux.sh` from this repo for a full install+persistence setup."""
-    elif env["system"] == "Linux":
-        body += """\n\nLM Studio: install via the official installer — `curl -fsSL https://lmstudio.ai/install.sh | bash` (not `pip install lm-studio` or `dnf install lm-studio`). Run `bash setup/lmstudio-linux.sh` from this repo for a full install+persistence setup."""
-    elif env["system"] == "Darwin":
-        body += """\n\nLM Studio: install via the official installer — `curl -fsSL https://lmstudio.ai/install.sh | bash` (not `brew install lm-studio`). Run `bash setup/lmstudio-macos.sh` from this repo for a full install+persistence setup."""
-    elif env["system"] == "Windows":
-        body += """\n\nLM Studio: install via the official installer — `irm https://lmstudio.ai/install.ps1 | iex` (not `winget install lm-studio`). Run the `setup/lmstudio-windows.ps1` script from this repo for a full install+persistence setup."""
-
-    if env["system"] == "Windows":
-        elevation = """If a task genuinely needs elevation and there's no real per-user alternative, prefix the run_command with `sudo` anyway (e.g. `sudo winget install --scope machine foo`) — this is a universal "run this elevated" signal regardless of OS. On Windows it's translated into a native UAC consent prompt in the user's own session; Windows deliberately renders that on a secure desktop that no process (including this one) can read a password from, so the user clicks Yes (or, on a standard account, types an admin password directly into Windows' own dialog — never into you). You will never see or handle that password; you'll just get the real result back once they respond, or a clear "declined/timed out" result if they don't."""
-    else:
-        elevation = """If a task genuinely needs root and there's no real per-user alternative (writing to /etc, a system package install, etc.), prefix the run_command with `sudo` — e.g. `sudo dnf install foo`. This pauses your turn and puts a real password prompt in front of the user in their browser; once they answer (or decline, or 180s passes with no answer) you get the actual result back and continue — it is not a dead end and does not fail silently, so don't avoid a task just because it needs root."""
-
-    return f"{header}\n\n{body}\n\n{elevation} That said, still prefer a non-root path first when one genuinely exists — asking for elevation is a bigger interruption to the user than not needing it, so don't reach for `sudo` out of habit when there's an equally good non-elevated option."
+    how = {
+        "Windows": "Prefer `winget install --scope user <id>` (find ids with `winget search`) or Scoop.",
+        "Darwin": "Prefer Homebrew (`brew install`, `brew install --cask` for apps).",
+        "Linux": "Use the package manager with sudo, or Flatpak.",
+    }.get(env["system"], "Find out with check_command which package manager there is.")
+    if env["atomic"]:
+        how = ("This Linux is read-only: `rpm-ostree install` needs a restart, which ends this conversation. Prefer "
+               "`flatpak install --user -y flathub <id>` (first `flatpak remote-add --user --if-not-exists flathub "
+               "https://flathub.org/repo/flathub.flatpakrepo`). If rpm-ostree is the only way, do it last, warn the user, "
+               "and leave a note of what is left to do.")
+    if env["system"] == "Linux":
+        how += " Windows programs run through Wine, Proton or Lutris, if installed."
+    return f"Computer: {env['distro'] or env['system']}. Package managers: {', '.join(env['package_managers']) or 'none found'}. {how}"
 
 
 def _core_lessons_text() -> str:
-    """Loaded fresh on every call (not cached) from core_lessons.json, the
-    dedicated, browsable file for lessons learned from real incidents — as
-    opposed to skills.json (on-demand playbooks looked up by name) or the
-    foundational operating instructions below, which aren't "lessons" so much
-    as the basic contract for how the agent behaves at all. Editing the file
-    (or via /api/lessons) takes effect on the very next turn, no restart."""
-    lessons = core._load_json_list(core.LESSONS_FILE)
-    if not lessons:
-        return ""
-    body = "\n".join(f"- {l['title']}: {l['lesson']}" for l in lessons if l.get("title") and l.get("lesson"))
-    return f"\nLessons learned from real incidents (see core_lessons.json for the full list with reasoning):\n{body}\n"
+    """Rules from core_lessons.json, read anew each time, so that an edit (or
+    /api/lessons) counts from the next turn. Keep them short: they are sent
+    with every single step."""
+    lessons = [l for l in core._load_json_list(core.LESSONS_FILE) if l.get("title") and l.get("lesson")]
+    return "\n".join(["Rules learned earlier:", *(f"- {l['title']}: {l['lesson']}" for l in lessons)]) if lessons else ""
 
 
 # Tools that only look. Plan mode allows nothing else.
@@ -353,66 +311,29 @@ def _agent_tool_instructions(plan: bool = False) -> str:
         arg_desc = ", ".join(f'"{p}"' + ("" if p in required else " (optional)") for p in params) or "no arguments"
         lines.append(f"- {fn['name']}({arg_desc}): {fn['description']}")
     tool_list = "\n".join(lines)
-    app_hint = (" plus /app (the container bind-mount carrying this project's code — "
-                "reach the repo with /app/... paths like /app/backend/main.py)") if Path("/app").is_dir() else ""
-    wine_hint = ("- This machine can run Windows .exe files via Wine/Proton — check_command for `wine`, and also look for Steam Proton installs (e.g. under ~/.local/share/Steam/steamapps/common/Proton* and ~/.local/share/Steam/compatibilitytools.d/) or Lutris (`lutris`), which are the ways to run a Windows executable here. If someone asks you to \"install\"/\"run\" a Windows program on this machine, that's your path — not `dotnet build`/MSBuild, which only work for source that's actually buildable on Linux."
-                 if core.HOST_ENV["system"] == "Linux" else "")
-    return f"""You have tools available. These are the ONLY real tools — never invent a tool name, and always use the exact argument names shown here (don't guess or rename them):
+    app_hint = ", and /app, this app's own code" if Path("/app").is_dir() else ""
+    return f"""Your tools, with their exact argument names. There are no others:
 {tool_list}
 
-All file tools (list_files, read_file, write_file, edit_file, grep_files, search_files, run_command) are confined to the home directory and mounted drives{app_hint}. Paths are relative to that scope unless they start with a scope root.
+Paths are relative to the home folder; mounted drives{app_hint} can be reached with full paths.
 
-When you need to use a tool, your ENTIRE response must be ONLY this — no narration, no explanation before or after, nothing else on the line:
+To use a tool, answer with ONLY this and nothing before or after it:
 ```tool
 {{"name": "tool_name", "arguments": {{...}}}}
 ```
-The tool will be executed for you and its real result given back to you as the next message. Never fabricate what a tool would return, and never write example/hypothetical output as if it were a real result — if a tool call fails or doesn't exist, say so and try a different real tool or ask the user, rather than making up an answer. Once you have everything you need and the task is complete, respond in plain natural language summarizing what you actually did and the real outcome — do not emit another tool call once the task is finished.
+The real result comes back as the next message. Never invent a result. When the task is done, answer in plain words, without a tool call.
 
-Working method (this is how top-tier coding agents operate — follow it):
-- PLAN FIRST: for any task needing 3+ steps, call todo_write with the full step list before doing anything else, then mark steps in_progress/completed as you actually go. Update it when reality diverges from the plan — the user sees this list live.
-- KNOW THE PROJECT: when you start work in a code base you have not seen yet, call code_map on its folder first.
-- SEARCH, DON'T GUESS: to find where something lives in the codebase, use grep_files (contents) / search_files (filenames) / read_file, and include real line numbers in what you tell the user. Never speculate about code you haven't read.
-- SURGICAL EDITS: for changes to existing files, use edit_file (exact old_string → new_string) — NOT write_file. Rewriting a whole file from memory silently drops whatever you misremembered; a targeted edit can only touch what you named. write_file is for genuinely new files only. Every edit/write returns a unified diff — read it to verify the change is what you intended.
-- DELEGATE HEAVY READING: when a task involves reading lots of files or long command output that you don't need verbatim (codebase exploration, "how does X work" research), use the task tool — the subagent burns ITS context on the reading and only the distilled report comes back to yours.
-- VERIFY YOUR WORK: after changing code/config, actually run/test it (execute_code, run_command) and react to the real output instead of declaring success and stopping.
+How to work:
+- Do the task yourself with the tools instead of describing it. Ask only when you are truly stuck, or before something that cannot be undone.
+- For 3 or more steps, call todo_write first and keep it up to date.
+- Look things up in the files, never guess. Read only the parts you need.
+- Change files with edit_file. Afterwards run or test the result, and report what really happened, also when it failed.
+- If one way does not work here, say why and find another.
+- When a skill or specialist agent in the lists above fits the request, load it with get_skill or hand over with task.
+- Be brief: no introductions, no repeating of file contents or tool output.
 
-You are expected to actually DO the task with these tools — write the file, run the fix, run the build — not describe a plan and stop to ask whether it should proceed. Only stop and ask the user a question when you are genuinely blocked (missing credentials, a genuinely ambiguous target you can't infer, a destructive/irreversible action outside the project directory) — never merely to get permission for something you already have a working tool for.
-
-You may install whatever software the task needs (package-manager installs, `ollama pull`, `flatpak install`, `git clone` + build, `npm install`/`pip install`, anything else) without asking permission first — the user has already directed full autonomy. Just say what you're installing as you go, and respect the platform caveats below (e.g. the atomic-distro reboot notes — those are physics, not restrictions).
-
-Before attempting to build or run something, check whether the tools it needs actually exist here — use check_command (e.g. is `dotnet`, `npm`, `cargo`, `wine` installed?) rather than assuming and finding out only when the build fails. Use run_command to actually execute installs/builds/tests (`npm install`, `pip install -r requirements.txt`, `git clone ...`, `cargo build`, `make`, package-manager installs, etc.) instead of just telling the user what command they should run themselves. If a build/run approach genuinely can't work on this machine (wrong OS/platform, a required toolchain is missing and can't sensibly be installed), don't just repeat the same doomed steps or narrate a plan you can't execute — say clearly why it won't work, and then actively look for a way that does. Use web_search if you're not sure how to get something done, what the right command/approach is, or where to get a file.
-{wine_hint}
-
-{_install_and_elevation_guidance()}
-{_core_lessons_text()}
-
-AUTONOMOUS SKILL & AGENT USAGE — follow these rules strictly:
-- Universal task execution standard: for ANY actionable task (not just
-  Q&A) — finding, fixing, creating, building, changing, installing,
-  downloading, uploading, searching, investigating, testing, configuring,
-  researching, explaining, organising, cleaning, diagnosing, automating —
-  call get_skill "universal_task_execution" BEFORE starting and follow it.
-  The user's requested end state is the goal; a missing tool is not a
-  blocker (investigate and try a viable alternative); verify every major
-  step before claiming it; report precise status (COMPLETE / PARTIALLY
-  COMPLETE / BLOCKED / FAILED / NOT VERIFIED / NOT RECOVERABLE); protect
-  user data; explain results in plain English a non-technical person can
-  follow.
-- The skill library above contains many entries. When a user's question
-  matches any skill or agent by name or keyword, you MUST call get_skill
-  with the exact name BEFORE answering. Do not answer from memory when
-  a relevant skill exists — load its instructions and follow them.
-- When a task matches an agent's specialty, call task with agent="<name>"
-  to delegate. Do not try to handle specialist tasks yourself when a
-  dedicated agent exists.
-- The get_skill tool loads full step-by-step instructions for any
-  registered skill. Use it proactively, not only when explicitly asked.
-- Skills and agents are the primary mechanism for quality answers —
-  a model that skips them answers from raw capability instead of
-  following proven playbooks. Always check if a relevant skill/agent
-  exists before answering a question.
-
-Getting the user's actual goal done is the priority — explaining why the first approach you thought of doesn't work is a step along the way, not the finish line."""
+{_install_guidance()}
+{_core_lessons_text()}"""
 
 
 def _clip_for_model(text: str, limit: int = 8000) -> str:
