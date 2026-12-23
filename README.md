@@ -47,6 +47,7 @@ Free software under the [GNU General Public License 3.0](LICENSE): use it, chang
 | Its maker's own engine | [Ghidra](https://github.com/NationalSecurityAgency/ghidra), which can take hours |
 
   Unreal Engine games and encrypted games cannot be read; for those it goes by what is written about them. On ARM64 Linux there are no builds of the tools for Godot, GameMaker and own engines. How good the result gets depends on the model: a small game can come out well, a huge one will not. Only read games you have the right to.
+- **Usable at once** — run or save the game as soon as it is written. The app goes on repairing it, and you can stop that at any time without losing anything.
 - **No size or time limits** on reading apps and games or downloading remakes.
 
 ### Licence

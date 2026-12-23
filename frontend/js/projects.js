@@ -417,13 +417,18 @@ async function downloadGame(button) {
 }
 
 // Has the server check the files, and the model fix what is broken. A game is
-// also played for a few seconds. Returns the files as they are at the end.
-async function checkProject(model, name, platform, content) {
+// also played for a few seconds. Returns the files as they are at the end, and
+// hands them to keep() whenever they got better, so stopping loses nothing.
+let checkingProject = null;
+
+async function checkProject(model, name, platform, content, keep) {
+  checkingProject = new AbortController();
+  const { signal } = checkingProject;
   const status = document.getElementById('save-project-status');
   const say = (text, colour = 'var(--muted)') => { status.textContent = text; status.style.color = colour; };
   const repair = async errors => {
     const res = await fetch(`${API}/api/project/repair`, {
-      method: 'POST',
+      method: 'POST', signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model, app_name: name, platform, content, errors, game_rules: platform === 'game' ? foundGame.rules : '' })
     });
@@ -432,12 +437,13 @@ async function checkProject(model, name, platform, content) {
     for await (const event of readNdjson(res)) {
       if (event.type === 'problems') { say(`Fixing ${event.problems.length} problem(s): ${event.problems.slice(0, 3).join('; ')}`); written = 0; }
       else if (event.type === 'file') { say(`Repairing ${event.name}...`); written = 0; }
-      else if (event.type === 'text') { written += event.text.length; document.getElementById('gen-btn').textContent = `Fixing... ${Math.round(written / 1000)}k`; }
+      else if (event.type === 'text') { written += event.text.length; document.getElementById('gen-btn').textContent = `Fixing... ${Math.round(written / 1000)}k (press to stop)`; }
+      else if (event.type === 'saved') keep(content = event.content);
       else if (event.type === 'usage') addToWeeklyTokenUsage(event.tokens);
       else if (event.type === 'checked') result = event;
     }
     if (!result) throw new Error('the check stopped early');
-    content = result.content;
+    keep(content = result.content);
     return result;
   };
   try {
@@ -452,7 +458,7 @@ async function checkProject(model, name, platform, content) {
         result = await repair(errors);
         say('Playing it again...');
         errors = await tryPage(result.files);
-        if (errors.length > before.errors.length) { ({ content, result, errors } = before); break; }
+        if (errors.length > before.errors.length) { ({ content, result, errors } = before); keep(content); break; }
         result.fixed.forEach(file => fixed.add(file));
         result.problems = result.problems.filter(p => !before.errors.includes(p));
       }
@@ -462,13 +468,16 @@ async function checkProject(model, name, platform, content) {
     if (left.length) say(`Still to fix: ${left.slice(0, 5).join('; ')}.${repaired} Generating again or using a larger model may help.`, 'var(--danger)');
     else say(`\u2713 Checked, no problems found.${repaired}`, 'var(--accent)');
   } catch (err) {
-    say(`Could not finish checking: ${err.message}`, 'var(--danger)');
+    if (signal.aborted) say('Stopped. These are the files as they were by then. Try them, or generate again.');
+    else say(`Could not finish checking: ${err.message}`, 'var(--danger)');
   }
+  checkingProject = null;
   return content;
 }
 
 async function generateProject() {
   if (readingGame) { readingGame.abort(); return; }
+  if (checkingProject) { checkingProject.abort(); return; }
   const model = document.getElementById('model-select').value;
   if (!model) { alert('Select a model first'); return; }
   if (!modelReady(model)) return;
@@ -538,14 +547,15 @@ async function generateProject() {
         addToWeeklyTokenUsage(data.prompt_eval_count + (data.eval_count || 0));
       }
     }
-    btn.textContent = 'Checking...';
-    text = await checkProject(model, name, platform, text);
-    lastGeneratedContent = text;
+    btn.textContent = 'Checking... (press to stop)';
+    btn.disabled = false;
+    const keep = content => { lastGeneratedContent = content; };
+    keep(text);
+    for (const id of ['save-project-btn', 'run-project-btn', 'build-apk-btn']) document.getElementById(id).disabled = false;
+    text = await checkProject(model, name, platform, text, keep);
+    keep(text);
     output.innerHTML = renderMarkdown(text);
     output.querySelectorAll('pre code').forEach(el => hljs.highlightElement(el));
-    document.getElementById('save-project-btn').disabled = false;
-    document.getElementById('run-project-btn').disabled = false;
-    document.getElementById('build-apk-btn').disabled = false;
   } catch (err) {
     output.innerHTML = `<p style="color:var(--danger)">Error: ${escHtml(err.message)}</p>`;
   }

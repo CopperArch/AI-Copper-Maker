@@ -986,6 +986,8 @@ require('left-pad');
                  "index.html": '<script src="config.js"></script>\n<script src="main.js"></script>\n', "config.js": "export const a = 1;\nmodule.exports = a;\nexport { a };\n",
                  "tool.js": "module.exports = 1;\n"}
         self.assertEqual(sorted(project_check.tidy(files)), ["config.js", "index.html"])
+        started = {"package.json": '{"main": "main.js", "dependencies": {"electron": "1"}}', "main.js": "path.join(__dirname, 'preload.js')"}
+        self.assertEqual(project_check.tidy(started), ["preload.js"])
         self.assertEqual((files["config.js"], files["index.html"]), ("const a = 1;\n", '<script src="config.js"></script>\n'))
         self.assertIn("requestAnimationFrame", str(project_check.find_problems(files, platform="game")))
         self.assertNotIn("requestAnimationFrame", str(project_check.find_problems(files)))
