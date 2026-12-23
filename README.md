@@ -8,7 +8,7 @@ Built by [CopperArch](https://github.com/CopperArch).
 
 ## License
 
-Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) — free to use, modify, and share for any noncommercial purpose. Commercial use (selling it, running it as a paid service, bundling it into a paid product, etc.) requires a separate commercial license — open an issue on this repository to arrange one.
+Free software under the [GNU General Public License 3.0](LICENSE): use it, change it and share it, for any purpose, as long as what you share stays under the same licence. It comes **without any warranty, and its authors accept no liability** (sections 15 and 16). What you make with it, and having the right to read or copy a game or app, is your own responsibility.
 
 ---
 

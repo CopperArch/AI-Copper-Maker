@@ -308,6 +308,52 @@ function renderFeatureTags() {
 }
 
 let foundGame = { name: '', rules: '' };
+let studied = { key: '', design: '' };
+
+async function listInstalledGames() {
+  const { games } = await fetch(`${API}/api/games/installed`).then(r => r.json()).catch(() => ({ games: [] }));
+  document.getElementById('installed-games').innerHTML = games.map(g => `<option value="${escHtml(g.path)}">${escHtml(g.name)}</option>`).join('');
+}
+
+// Reads the game's own files and has the model write down how it works.
+async function studyGame(model, name, path) {
+  const key = `${model}|${path}`;
+  if (studied.key === key) return studied.design;
+  const say = text => { document.getElementById('game-results').textContent = text; };
+  const run = async (url, body) => {
+    const res = await fetch(API + url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await responseError(res));
+    for await (const data of readNdjson(res)) {
+      if (data.error) throw new Error(data.error);
+      if (data.done) return data;
+      say(data.status);
+    }
+    throw new Error('Stopped before it was finished');
+  };
+  const read = await run('/api/games/read', { path });
+  const study = await run('/api/games/study', { folder: read.folder, name, model });
+  say(`\u2713 ${read.engine}: read ${read.files} files, studied ${study.read} of ${study.parts} parts. Saved in ${read.folder}. ${read.note} ` +
+    (study.problem ? `Stopped early: ${study.problem} Generate again later to carry on from there.` : ''));
+  studied = { key: study.problem ? '' : key, design: study.design };
+  return study.design;
+}
+
+// "make me a game identical to X" typed in the chat: the name X, or ''.
+function gameAskedFor(text) {
+  const found = text.match(/^(?:please |can you |could you )*(?:make|build|create|write|clone|copy|recreate|remake)\b.{0,40}?\b(?:game|clone|copy|remake)\b.{0,30}?\b(?:identical(?: to)?|same as|exactly like|just like|like|of)\s+(?:the\s+(?:game\s+)?)?([^\n.!?]{2,60})[.!?]*$/i);
+  return found ? found[1].trim() : '';
+}
+
+function recreateGame(name) {
+  document.getElementById('gen-name').value = name;
+  const platform = document.getElementById('gen-platform');
+  platform.value = 'game';
+  platform.dispatchEvent(new Event('change'));
+  switchTab('generate');
+  generateProject();
+}
 
 async function findGame() {
   const name = document.getElementById('gen-name').value.trim();
@@ -422,7 +468,22 @@ async function generateProject() {
   if (!name) { alert('Enter an app name'); return; }
 
   const platform = document.getElementById('gen-platform').value;
-  if (platform === 'game' && foundGame.name !== name) await findGame();
+  let rules = '';
+  if (platform === 'game') {
+    if (foundGame.name !== name) await findGame();
+    rules = foundGame.rules;
+    const path = document.getElementById('game-path').value.trim();
+    if (path) {
+      const button = document.getElementById('gen-btn');
+      button.disabled = true; button.textContent = 'Reading the game...';
+      try {
+        rules = `Taken from the game's own files:\n${await studyGame(model, name, path)}\n\n${rules}`;
+      } catch (err) {
+        document.getElementById('game-results').textContent = `The game's files could not be used: ${err.message}. Going by its written rules instead.`;
+      }
+      button.disabled = false;
+    }
+  }
 
   const output = document.getElementById('generate-output');
   output.innerHTML = '<div style="padding:20px;color:var(--muted)"><div class="thinking"><span></span><span></span><span></span></div> Generating project...</div>';
@@ -446,7 +507,7 @@ async function generateProject() {
         app_name: name,
         platform,
         features,
-        game_rules: platform === 'game' ? foundGame.rules : '',
+        game_rules: rules,
       })
     });
 

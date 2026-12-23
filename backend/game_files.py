@@ -376,7 +376,7 @@ async def _read_unity(source: Path, out: Path):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    proc = await spawn(str(_find("AssetRipper", "**/AssetRipper.GUI.Free*")), "--headless", "--log", "false", "--port", str(port),
+    proc = await spawn(str(_find("AssetRipper", "**/AssetRipper.GUI.Free*")), "--headless", "--log-path", str(HOME / "AssetRipper.log"), "--port", str(port),
                        cwd=str(HOME), stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                        stderr=asyncio.subprocess.DEVNULL)
     try:
@@ -385,9 +385,11 @@ async def _read_unity(source: Path, out: Path):
                 answer = await client.post(f"http://127.0.0.1:{port}/{what}", data={"path": str(path)})
                 if answer.status_code >= 400:
                     raise CannotRead("AssetRipper could not read this game")
-            for _ in range(120):
+            for _ in range(60):
+                if proc.returncode is not None:
+                    raise CannotRead("AssetRipper did not start")
                 with contextlib.suppress(httpx.HTTPError):
-                    await client.get(f"http://127.0.0.1:{port}/openapi.json")
+                    await client.get(f"http://127.0.0.1:{port}/openapi.json", timeout=5)
                     break
                 await asyncio.sleep(0.5)
             for label, what, path in (("Opening the game", "LoadFile" if source.is_file() else "LoadFolder", source),

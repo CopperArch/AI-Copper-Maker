@@ -296,7 +296,7 @@
           </div>
           <div class="field">
             <label>Platform</label>
-            <select id="gen-platform" onchange="document.getElementById('game-field').hidden = this.value !== 'game'">
+            <select id="gen-platform" onchange="document.getElementById('game-field').hidden = this.value !== 'game'; if (this.value === 'game') listInstalledGames()">
               <optgroup label="📱 Mobile (iOS / Android)">
                 <option value="react-native">React Native (Expo)</option>
                 <option value="flutter">Flutter</option>
@@ -312,6 +312,8 @@
           </div>
           <div class="field" id="game-field" hidden>
             <button class="btn btn-secondary btn-full btn-sm" id="find-game-btn" onclick="findGame()">🕹 Find remakes and rules of this game</button>
+            <input type="text" id="game-path" list="installed-games" placeholder="Have the game? Pick it, or paste its folder or file" style="margin-top:6px">
+            <datalist id="installed-games"></datalist>
             <div id="game-results" style="font-size:12px;color:var(--muted);margin-top:6px">Enter the game's name above. An open-source remake is the closest match there is; if none suits you, Generate Code writes a new one from the game's rules.</div>
           </div>
           <div class="field">
