@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 WINDOWS = sys.platform == "win32"
@@ -36,12 +37,12 @@ async def kill_tree(proc: asyncio.subprocess.Process | None):
             # signal the group this app itself belongs to.
             if os.getpgid(proc.pid) == proc.pid:
                 os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     if proc.returncode is None:
         try:
             proc.kill()
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     try:
         await asyncio.wait_for(proc.wait(), timeout=5)
@@ -98,3 +99,34 @@ async def stream_output(proc: asyncio.subprocess.Process, timeout: float):
     finally:
         task.cancel()
         await kill_tree(proc)
+
+
+def _decode(data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        # Windows' own tools answer in the console's code page.
+        return data.decode("oem" if WINDOWS else "utf-8", errors="replace")
+
+
+async def run_shell(command: str, cwd: str, timeout: float, keep: int = 64_000) -> tuple[int | None, str]:
+    """Run a shell command and return (exit code, end of its output). The
+    code is None if it was stopped for taking too long.
+
+    Output goes to a file, not a pipe: a pipe only closes when every process
+    holding it has ended, so `server &` would never return."""
+    with tempfile.TemporaryFile() as out:
+        kwargs = {} if WINDOWS else {"start_new_session": True}
+        proc = await asyncio.create_subprocess_shell(
+            command, stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=asyncio.subprocess.STDOUT,
+            cwd=cwd, **kwargs)
+        code = None
+        try:
+            code = await asyncio.wait_for(proc.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            await kill_tree(proc)
+        size = out.seek(0, os.SEEK_END)
+        out.seek(max(0, size - keep))
+        return code, _decode(out.read()).replace("\r\n", "\n")

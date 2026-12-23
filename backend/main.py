@@ -5,9 +5,13 @@ import functools
 import html
 import glob
 import hashlib
+import heapq
 import imaplib
+import itertools
 import json
 import logging
+import math
+import operator
 import os
 import platform
 import re
@@ -17,11 +21,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from email import message_from_bytes
 from email.header import decode_header
 from email.utils import parseaddr
@@ -32,21 +38,16 @@ from typing import Any
 
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from androguard.core.apk import APK as AndroguardAPK
-from androguard.misc import AnalyzeAPK
-# androguard logs every parsed manifest tag at DEBUG via loguru (not stdlib
-# logging, so the usual logging.getLogger(...).setLevel() has no effect on
-# it) — left alone this floods the uvicorn console on every APK analyzed.
-from loguru import logger as _apk_logger
-_apk_logger.remove()
-from fastapi import Body, FastAPI, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse, JSONResponse, Response, RedirectResponse
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse, Response, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import db
-from http_util import error_text, http_client, iter_lines, raise_for_stream
-from procs import kill_tree, spawn, stream_output
+from http_util import PROBE_TIMEOUT, http_client, iter_lines, normalize_usage, raise_for_stream, server_url
+from security import LocalOnlyMiddleware
+from storage import atomic_write, read_document, read_json, write_document
+from procs import kill_tree, run_shell, spawn, stream_output
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,7 @@ async def lifespan(app: FastAPI):
             pass
 
 app = FastAPI(title="AI Copper Maker", lifespan=lifespan)
+app.add_middleware(LocalOnlyMiddleware)
 
 # No CORS middleware, deliberately: the frontend is served from this same
 # origin so it doesn't need one, and this API has no authentication of its
@@ -135,14 +137,14 @@ app = FastAPI(title="AI Copper Maker", lifespan=lifespan)
 # everything else is denied by the browser by default — which is what we
 # want here.
 
-OLLAMA = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
-LMSTUDIO = os.environ.get("LMSTUDIO_HOST", "http://localhost:1234")
-LLAMA_CPP = os.environ.get("LLAMA_CPP_HOST", "http://localhost:8080")
+OLLAMA = server_url("OLLAMA_HOST", 11434)
+LMSTUDIO = server_url("LMSTUDIO_HOST", 1234)
+LLAMA_CPP = server_url("LLAMA_CPP_HOST", 8080)
 # AirLLM (streamed-layer big-model inference, see setup/airllm-linux.sh and
 # backend/airllm_server.py): a separate OpenAI-compatible server in its own
 # venv, reached exactly like llama.cpp/LM Studio. One loaded model at a time;
 # models are referenced as "airllm/<hf repo id or local path>".
-AIRLLM = os.environ.get("AIRLLM_HOST", "http://localhost:8082")
+AIRLLM = server_url("AIRLLM_HOST", 8082)
 LMS_BIN = shutil.which("lms") or str(
     Path.home() / ".lmstudio" / "bin" / ("lms.exe" if platform.system() == "Windows" else "lms")
 )
@@ -318,10 +320,7 @@ def _load_spend() -> dict:
     "by_model": {model: dollars}}. A new month rolls the ledger back to zero
     (previous months aren't archived — this is an awareness meter, not an
     invoice archive)."""
-    try:
-        data = json.loads(SPEND_FILE.read_text()) if SPEND_FILE.exists() else {}
-    except (json.JSONDecodeError, OSError):
-        data = {}
+    data = read_json(SPEND_FILE, {})
     this_month = datetime.now().strftime("%Y-%m")
     if data.get("period") != this_month:
         data = {"period": this_month, "spent": 0.0, "by_model": {}}
@@ -334,7 +333,7 @@ def _record_spend(model: str, cost: float):
     data["spent"] = round(data.get("spent", 0.0) + cost, 6)
     data["by_model"][model] = round(data["by_model"].get(model, 0.0) + cost, 6)
     try:
-        SPEND_FILE.write_text(json.dumps(data, indent=2))
+        atomic_write(SPEND_FILE, json.dumps(data, indent=2))
     except (OSError, IOError):
         pass  # ledger is best-effort; never let it break a real completion
 
@@ -367,13 +366,13 @@ _API_KEY_ENV = {
 }
 
 
+def _stored_api_keys() -> dict:
+    """Keys the user typed into the app, without any from the environment."""
+    return read_json(API_KEYS_FILE, {})
+
+
 def _load_api_keys() -> dict:
-    keys = {}
-    if API_KEYS_FILE.exists():
-        try:
-            keys = json.loads(API_KEYS_FILE.read_text())
-        except json.JSONDecodeError:
-            keys = {}
+    keys = _stored_api_keys()
     for name, env_name in _API_KEY_ENV.items():
         val = os.environ.get(env_name)
         if val:
@@ -382,12 +381,7 @@ def _load_api_keys() -> dict:
 
 
 def _save_api_keys(keys: dict):
-    API_KEYS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    API_KEYS_FILE.write_text(json.dumps(keys, indent=2))
-    try:
-        os.chmod(API_KEYS_FILE, 0o600)
-    except OSError:
-        pass
+    atomic_write(API_KEYS_FILE, json.dumps(keys, indent=2), private=True)
 
 
 FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
@@ -403,7 +397,7 @@ def _find_project_root(path: str) -> str:
     the original path's parent if no marker is found."""
     p = Path(path).resolve()
     for _ in range(20):  # don't go beyond 20 levels up
-        if any((p / marker).is_dir() for marker in (".git", "Cargo.toml", ".hg")):
+        if any((p / marker).exists() for marker in (".git", "Cargo.toml", ".hg")):
             return str(p)
         parent = p.parent
         if parent == p:  # reached filesystem root
@@ -425,7 +419,7 @@ def _detect_environment() -> dict:
     if system == "Linux":
         try:
             os_release = {}
-            for line in Path("/etc/os-release").read_text().splitlines():
+            for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
                 if "=" in line:
                     k, _, v = line.partition("=")
                     os_release[k] = v.strip().strip('"')
@@ -992,7 +986,7 @@ def _find_bad_npm_package(log_text: str):
 def _patch_package_json(project_dir: Path, package: str, action: str) -> bool:
     pkg_file = project_dir / "package.json"
     try:
-        data = json.loads(pkg_file.read_text())
+        data = json.loads(pkg_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
     changed = False
@@ -1005,7 +999,7 @@ def _patch_package_json(project_dir: Path, package: str, action: str) -> bool:
                 deps[package] = "latest"
             changed = True
     if changed:
-        pkg_file.write_text(json.dumps(data, indent=2))
+        pkg_file.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
     return changed
 
 async def _drain_running_process(run_id: str):
@@ -1345,6 +1339,7 @@ def _find_android_sdk() -> Path | None:
         os.environ.get("ANDROID_SDK_ROOT"),
         str(Path.home() / "Android" / "Sdk"),
         str(Path.home() / "Library" / "Android" / "sdk"),
+        str(Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "Android" / "Sdk"),
     ):
         if candidate and (Path(candidate) / "platform-tools").exists():
             return Path(candidate)
@@ -1392,14 +1387,14 @@ def _fix_kotlin_classpath_version(android_dir: Path) -> bool:
     build_gradle = android_dir / "build.gradle"
     if not build_gradle.exists():
         return False
-    text = build_gradle.read_text()
+    text = build_gradle.read_text(encoding="utf-8")
     unpinned = "classpath('org.jetbrains.kotlin:kotlin-gradle-plugin')"
     if unpinned not in text:
         return False
     build_gradle.write_text(text.replace(
         unpinned,
         'classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlinVersion")',
-    ))
+    ), encoding="utf-8", newline="\n")
     return True
 
 RELEASE_KEYSTORE_PATH = Path(__file__).parent.parent / "release.keystore"
@@ -1413,7 +1408,7 @@ def _ensure_release_keystore(java_home: str | None) -> tuple[str, str, str, str]
     "release" build variant is actually installable like debug builds
     already are out of the box."""
     if not RELEASE_KEYSTORE_PATH.exists():
-        keytool = f"{java_home}/bin/keytool" if java_home else "keytool"
+        keytool = str(Path(java_home) / "bin" / "keytool") if java_home else "keytool"
         subprocess.run([
             keytool, "-genkeypair", "-v",
             "-keystore", str(RELEASE_KEYSTORE_PATH),
@@ -1452,7 +1447,7 @@ async def build_apk_local(req: BuildApkLocalRequest):
         env = {**os.environ, "ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": str(sdk)}
         if java_home:
             env["JAVA_HOME"] = java_home
-            env["PATH"] = f"{java_home}/bin:" + env.get("PATH", "")
+            env["PATH"] = str(Path(java_home) / "bin") + os.pathsep + env.get("PATH", "")
 
         android_dir = project_dir / "android"
         if not android_dir.exists():
@@ -1461,16 +1456,15 @@ async def build_apk_local(req: BuildApkLocalRequest):
             # cached afterward the same way node_modules is).
             yield json.dumps({"type": "status", "status": "prebuild"}) + "\n"
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await spawn(
                     *_win_exec_args(["npx", "--yes", "expo", "prebuild", "--platform", "android", "--non-interactive"]),
                     cwd=str(project_dir), env=env,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 )
-                async for line in _iter_lines(proc.stdout):
+                async for _, line in stream_output(proc, 600):
                     yield json.dumps({"type": "log", "text": line}) + "\n"
-                code = await asyncio.wait_for(proc.wait(), timeout=300)
+                code = proc.returncode
             except asyncio.TimeoutError:
-                proc.kill()
                 yield json.dumps({"type": "error", "text": "expo prebuild timed out.\n"}) + "\n"
                 return
             if code != 0 or not android_dir.exists():
@@ -1513,16 +1507,15 @@ async def build_apk_local(req: BuildApkLocalRequest):
 
         yield json.dumps({"type": "status", "status": "building"}) + "\n"
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await spawn(
                 *gradle_args, cwd=str(android_dir), env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             )
-            async for line in _iter_lines(proc.stdout):
+            async for _, line in stream_output(proc, 2400):
                 yield json.dumps({"type": "log", "text": line}) + "\n"
-            code = await asyncio.wait_for(proc.wait(), timeout=1200)
+            code = proc.returncode
         except asyncio.TimeoutError:
-            proc.kill()
-            yield json.dumps({"type": "error", "text": "Gradle build timed out after 20 minutes.\n"}) + "\n"
+            yield json.dumps({"type": "error", "text": "Gradle build timed out after 40 minutes.\n"}) + "\n"
             return
 
         if code != 0:
@@ -1572,7 +1565,7 @@ async def system_ram():
         }
     info = {}
     try:
-        with open("/proc/meminfo") as f:
+        with open("/proc/meminfo", encoding="utf-8") as f:
             for line in f:
                 parts = line.split(":")
                 if len(parts) == 2:
@@ -1609,33 +1602,17 @@ async def system_lan_ip():
 
 @app.get("/api/health")
 async def health():
-    ollama_ok = False
-    lmstudio_ok = False
-    llama_cpp_ok = False
-    airllm_ok = False
-    async with http_client(timeout=3) as client:
+    async def up(client, url: str) -> bool:
         try:
-            r = await client.get(f"{OLLAMA}/api/tags")
-            ollama_ok = r.status_code == 200
+            return (await client.get(url)).status_code == 200
         except Exception:
-            pass
-        try:
-            r = await client.get(f"{LMSTUDIO}/v1/models")
-            lmstudio_ok = r.status_code == 200
-        except Exception:
-            pass
-        try:
-            r = await client.get(f"{LLAMA_CPP}/v1/models")
-            llama_cpp_ok = r.status_code == 200
-        except Exception:
-            pass
-        try:
-            r = await client.get(f"{AIRLLM}/health")
-            airllm_ok = r.status_code == 200
-        except Exception:
-            pass
-    return {"status": "ok", "ollama": ollama_ok, "lmstudio": lmstudio_ok,
-            "llama_cpp": llama_cpp_ok, "airllm": airllm_ok}
+            return False
+
+    async with http_client(timeout=PROBE_TIMEOUT) as client:
+        ollama, lmstudio, llama_cpp, airllm = await asyncio.gather(
+            up(client, f"{OLLAMA}/api/tags"), up(client, f"{LMSTUDIO}/v1/models"),
+            up(client, f"{LLAMA_CPP}/v1/models"), up(client, f"{AIRLLM}/health"))
+    return {"status": "ok", "ollama": ollama, "lmstudio": lmstudio, "llama_cpp": llama_cpp, "airllm": airllm}
 
 
 REPO_DIR = Path(__file__).parent.parent
@@ -1643,14 +1620,27 @@ REPO_DIR = Path(__file__).parent.parent
 # No formal release process (no GitHub Releases/tags exist for this repo —
 # see the note on /api/update/check below) — bump this by hand alongside the
 # README's own "v0.2" heading whenever a notable batch of changes lands.
-APP_VERSION = subprocess.run(["git", "describe", "--tags", "--always", "--dirty"], capture_output=True, text=True, cwd=Path(__file__).parent.parent).stdout.strip() or "dev"
+def _app_version() -> str:
+    try:
+        r = subprocess.run(["git", "describe", "--tags", "--always", "--dirty"],
+                           capture_output=True, text=True, cwd=REPO_DIR, timeout=10)
+        return r.stdout.strip() or "dev"
+    except (OSError, subprocess.TimeoutExpired):
+        return "dev"  # git is optional: only the version label and updates need it
+
+
+APP_VERSION = _app_version()
 
 
 async def _run_git(*args: str) -> tuple[int, str]:
-    proc = await asyncio.create_subprocess_exec(
-        "git", *args, cwd=str(REPO_DIR),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "git", *args, cwd=str(REPO_DIR), env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+    except FileNotFoundError:
+        return 127, "git is not installed"
     out, _ = await proc.communicate()
     return proc.returncode, out.decode(errors="replace").strip()
 
@@ -1744,7 +1734,6 @@ async def _is_published(ref: str) -> bool:
 async def _ddg_html_search(query: str, max_results: int) -> list[dict] | None:
     """Returns None specifically on DDG's anomaly/bot-detection interstitial
     (caller should fall back), otherwise a (possibly empty) results list."""
-    import urllib.parse
     encoded = urllib.parse.quote(query)
     url = f"https://html.duckduckgo.com/html/?q={encoded}"
     async with http_client(timeout=15, follow_redirects=True) as client:
@@ -1756,9 +1745,13 @@ async def _ddg_html_search(query: str, max_results: int) -> list[dict] | None:
         r'<a class="result__snippet".*?>(.*?)</a>',
         r.text, re.DOTALL
     ):
-        link = match.group(1)
-        title = re.sub(r'<[^>]+>', '', match.group(2)).strip()
-        snippet = re.sub(r'<[^>]+>', '', match.group(3)).strip()
+        link = html.unescape(match.group(1))
+        # Links go through a tracking redirect that carries the real address.
+        target = urllib.parse.parse_qs(urllib.parse.urlsplit(link).query).get("uddg")
+        if target and "duckduckgo.com/l/" in link:
+            link = target[0]
+        title = html.unescape(re.sub(r'<[^>]+>', '', match.group(2))).strip()
+        snippet = html.unescape(re.sub(r'<[^>]+>', '', match.group(3))).strip()
         results.append({"title": title, "url": link, "snippet": snippet})
         if len(results) >= max_results:
             break
@@ -1867,7 +1860,7 @@ async def generate_image(req: ImageGenRequest):
     if req.model:
         model = req.model
     else:
-        async with http_client(timeout=5) as client:
+        async with http_client(timeout=PROBE_TIMEOUT) as client:
             try:
                 r = await client.get(f"{OLLAMA}/api/tags")
                 # Prefer models that actually generate images; vision-
@@ -2089,7 +2082,7 @@ async def image_local_install():
             IMAGEGEN_STATE_FILE.write_text(json.dumps({
                 "backend": gpu["backend"], "gpu_name": gpu["gpu_name"], "vram_gb": gpu["vram_gb"],
                 "gpu_active": gpu_active, "installed_at": time.time(),
-            }))
+            }), encoding="utf-8", newline="\n")
         except OSError:
             pass
         if gpu_active:
@@ -2176,7 +2169,22 @@ def _wide_scan_roots() -> list[Path]:
         roots.append(app_mount)
     for pattern in ("/run/media/*/*", "/media/*", "/mnt/*"):
         roots.extend(Path(p) for p in glob.glob(pattern) if Path(p).is_dir())
-    return roots
+    return roots + _windows_drives()
+
+def _windows_drives() -> list[Path]:
+    """The Windows counterpart of the mount points above: every other drive,
+    but not the system one, for the same reason "/" is left out."""
+    if HOST_ENV["system"] != "Windows":
+        return []
+    import ctypes
+    kernel32 = ctypes.windll.kernel32
+    mask = kernel32.GetLogicalDrives()
+    system = os.environ.get("SystemDrive", "C:").upper()
+    drives = [f"{chr(65 + i)}:" for i in range(26) if mask >> i & 1]
+    removable, fixed, remote = 2, 3, 4
+    return [Path(d + "\\") for d in drives
+            if d != system and kernel32.GetDriveTypeW(d + "\\") in (removable, fixed, remote)
+            and os.path.isdir(d + "\\")]
 
 def _is_path_under_wide_roots(target: Path) -> bool:
     return any(target.is_relative_to(root.resolve()) for root in _wide_scan_roots())
@@ -2191,9 +2199,9 @@ def _resolve_in_base(raw_path: str, base: Path) -> Path:
     came back "Directory not found" because of this literal join). Since
     `base` already IS the home directory, "~/X" and bare "~" both just mean
     "X relative to base" here."""
-    if raw_path in ("~", "~/", ""):
+    if raw_path in ("~", "~/", "~\\", ""):
         return base
-    if raw_path.startswith("~/"):
+    if raw_path.startswith(("~/", "~\\")):
         raw_path = raw_path[2:]
     return (base / raw_path).resolve()
 
@@ -2214,7 +2222,7 @@ def _rel_display(entry: Path, base: Path) -> str:
     form; the full absolute path otherwise (an entry from a different wide
     root, e.g. a mounted drive, has no meaningful path relative to home)."""
     try:
-        return str(entry.relative_to(base))
+        return entry.relative_to(base).as_posix()
     except ValueError:
         return str(entry)
 
@@ -2317,7 +2325,7 @@ async def files_roots():
     return {"places": places, "devices": devices, "network": network}
 
 @app.get("/api/files/list")
-async def list_files(path: str = ""):
+def list_files(path: str = ""):
     target = _resolve_files_tab_path(path)
     if not _is_path_under_wide_roots(target):
         raise HTTPException(403, "Path outside allowed directory")
@@ -2336,7 +2344,7 @@ async def list_files(path: str = ""):
     return {"files": files, "dirs": dirs, "current_path": str(target)}
 
 @app.post("/api/files/read")
-async def read_file(req: FileReadRequest):
+def read_file(req: FileReadRequest):
     target = _resolve_files_tab_path(req.path)
     if not _is_path_under_wide_roots(target):
         raise HTTPException(403, "Path outside allowed directory")
@@ -2349,19 +2357,28 @@ async def read_file(req: FileReadRequest):
         raise HTTPException(500, f"Cannot read file: {e}")
 
 @app.post("/api/files/write")
-async def write_file(req: FileWriteRequest):
+def write_file(req: FileWriteRequest):
     target = _resolve_files_tab_path(req.path)
     if not _is_path_under_wide_roots(target):
         raise HTTPException(403, "Path outside allowed directory")
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        target.write_text(req.content)
+        # The browser's text box turns every line ending into \n.
+        newline = "\n"
+        if target.is_file():
+            try:
+                newline = read_document(target)[1]
+            except ValueError as e:
+                raise HTTPException(415, str(e))
+        write_document(target, req.content, newline)
         return {"saved": True, "path": str(target)}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"Cannot write file: {e}")
 
 @app.post("/api/files/mkdir")
-async def mkdir_file(req: FileMkdirRequest):
+def mkdir_file(req: FileMkdirRequest):
     target = _resolve_files_tab_path(req.path)
     if not _is_path_under_wide_roots(target) or target in {r.resolve() for r in _wide_scan_roots()}:
         raise HTTPException(403, "Path outside allowed directory")
@@ -2374,13 +2391,12 @@ async def mkdir_file(req: FileMkdirRequest):
         raise HTTPException(500, f"Cannot create folder: {e}")
 
 @app.post("/api/files/delete")
-async def delete_file(req: FileDeleteRequest):
+def delete_file(req: FileDeleteRequest):
     target = _resolve_files_tab_path(req.path)
     if not _is_path_under_wide_roots(target) or target in {r.resolve() for r in _wide_scan_roots()}:
         raise HTTPException(403, "Path outside allowed directory")
     if not target.exists():
         raise HTTPException(404, "Not found")
-    import shutil
     try:
         if target.is_dir():
             shutil.rmtree(target)
@@ -2391,7 +2407,7 @@ async def delete_file(req: FileDeleteRequest):
         raise HTTPException(500, f"Cannot delete: {e}")
 
 @app.post("/api/files/rename")
-async def rename_file(req: FileRenameRequest):
+def rename_file(req: FileRenameRequest):
     target = _resolve_files_tab_path(req.path)
     if not _is_path_under_wide_roots(target) or target in {r.resolve() for r in _wide_scan_roots()}:
         raise HTTPException(403, "Path outside allowed directory")
@@ -2447,7 +2463,7 @@ async def upload_file(request: Request):
     return {"uploaded": uploaded}
 
 @app.post("/api/files/search")
-async def search_files(req: FileSearchRequest):
+def search_files(req: FileSearchRequest):
     # Mirrors the agent-tool "search_files" dispatch branch: an explicit
     # absolute path (e.g. a mounted drive under /run/media, /media, /mnt)
     # must resolve there, not get silently forced under `base` — pathlib's
@@ -2463,7 +2479,6 @@ async def search_files(req: FileSearchRequest):
     if req.path and not search_roots[0].exists():
         return {"results": []}
 
-    from fnmatch import fnmatch
     results = []
     for search_path in search_roots:
         if len(results) >= 500:
@@ -2518,13 +2533,17 @@ def _chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP)
         start = end - overlap
     return [c for c in chunks if c.strip()]
 
-def _cosine_sim(a: list, b: list) -> float:
-    dot = sum(x * y for x, y in zip(a, b))
-    norm_a = sum(x * x for x in a) ** 0.5
-    norm_b = sum(y * y for y in b) ** 0.5
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
+def _rank_chunks(query: list, index: list, top_k: int) -> list:
+    """(score, entry) for the entries closest to the query, best first."""
+    query_norm = math.hypot(*query)
+    scored = []
+    for entry in index:
+        vector = entry["embedding"]
+        norm = query_norm * math.hypot(*vector)
+        # Entries made with another embedding model can't be compared.
+        if norm and len(vector) == len(query):
+            scored.append((sum(map(operator.mul, query, vector)) / norm, entry))
+    return heapq.nlargest(top_k, scored, key=lambda pair: pair[0])
 
 async def _embed_texts(model: str, texts: list) -> list:
     async with http_client(timeout=120) as client:
@@ -2541,9 +2560,9 @@ async def build_search_index(req: IndexRequest):
     if not target.exists():
         return {"indexed_files": 0, "chunks": 0}
 
-    index = _load_json_list(SEARCH_INDEX_FILE)
+    index = await asyncio.to_thread(_load_json_list, SEARCH_INDEX_FILE)
     # Drop any existing entries under this path so re-indexing replaces stale chunks
-    prefix = str(target.relative_to(base)) if target != base else ""
+    prefix = target.relative_to(base).as_posix() if target != base else ""
     index = [e for e in index if not (e["path"] == prefix or e["path"].startswith(prefix + "/"))] if prefix else []
 
     MAX_INDEX_FILE_BYTES = 512_000  # a stray multi-GB log/dump matching a text extension used to synchronously read()
@@ -2554,12 +2573,14 @@ async def build_search_index(req: IndexRequest):
     files_indexed = 0
     total_chunks = 0
     skipped_large = 0
-    candidates = _safe_rglob(target) if target.is_dir() else [target]
-    for entry in candidates:
+    def find_candidates() -> list[Path]:
+        files = _safe_rglob(target) if target.is_dir() else [target]
+        matching = (f for f in files if f.suffix.lower() in TEXT_FILE_EXTS and f.is_file())
+        return list(itertools.islice(matching, MAX_INDEX_FILES * 5))
+
+    for entry in await asyncio.to_thread(find_candidates):
         if files_indexed >= MAX_INDEX_FILES:
             break
-        if not entry.is_file() or entry.suffix.lower() not in TEXT_FILE_EXTS:
-            continue
         st = _safe_stat(entry)
         if st and st.st_size > MAX_INDEX_FILE_BYTES:
             skipped_large += 1
@@ -2573,7 +2594,7 @@ async def build_search_index(req: IndexRequest):
             continue
         if not text.strip():
             continue
-        rel = str(entry.relative_to(base))
+        rel = entry.relative_to(base).as_posix()
         chunks = _chunk_text(text)
         if not chunks:
             continue
@@ -2586,7 +2607,7 @@ async def build_search_index(req: IndexRequest):
         files_indexed += 1
         total_chunks += len(chunks)
 
-    _save_json_list(SEARCH_INDEX_FILE, index)
+    await asyncio.to_thread(_save_json_list, SEARCH_INDEX_FILE, index)
     return {"indexed_files": files_indexed, "chunks": total_chunks, "skipped_large_files": skipped_large}
 
 @app.get("/api/search/index/status")
@@ -2605,9 +2626,7 @@ async def semantic_search_endpoint(req: SemanticSearchRequest):
     except Exception as e:
         raise HTTPException(502, f"Embedding error (is '{req.model}' pulled? try: ollama pull {req.model}): {e}")
 
-    scored = [(_cosine_sim(query_emb, e["embedding"]), e) for e in index]
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top = scored[:req.top_k]
+    top = await asyncio.to_thread(_rank_chunks, query_emb, index, req.top_k)
     return {"results": [
         {"path": e["path"], "chunk_index": e["chunk_index"], "text": e["text"][:500], "score": round(score, 4)}
         for score, e in top
@@ -2888,7 +2907,7 @@ async def _run_privileged_windows(cmd: str, cwd: Path, timeout: int) -> str:
     test against — confirm this actually works before relying on it."""
     out_path = Path(tempfile.gettempdir()) / f"llmcoder-elev-{uuid.uuid4().hex}.log"
     bat_path = Path(tempfile.gettempdir()) / f"llmcoder-elev-{uuid.uuid4().hex}.bat"
-    bat_path.write_text(f'@echo off\r\ncd /d "{cwd}"\r\n{cmd} > "{out_path}" 2>&1\r\n', encoding="utf-8")
+    bat_path.write_bytes(f'@echo off\r\nchcp 65001 >nul\r\ncd /d "{cwd}"\r\n({cmd}) > "{out_path}" 2>&1\r\n'.encode("utf-8"))
     ps_script = (
         f'try {{ Start-Process -FilePath "{bat_path}" -Verb RunAs -Wait -WindowStyle Hidden }} '
         f'catch {{ $_.Exception.Message | Out-File -FilePath "{out_path}" -Append -Encoding utf8 }}'
@@ -2902,7 +2921,7 @@ async def _run_privileged_windows(cmd: str, cwd: Path, timeout: int) -> str:
     except asyncio.TimeoutError:
         proc.kill()
         return f"Elevated command timed out after {timeout}s and was killed: {cmd}"
-    output = out_path.read_text(errors="replace") if out_path.exists() else \
+    output = out_path.read_text(encoding="utf-8", errors="replace") if out_path.exists() else \
         "(no output captured — the user may have denied the UAC prompt)"
     for p in (bat_path, out_path):
         try:
@@ -2914,7 +2933,8 @@ async def _run_privileged_windows(cmd: str, cwd: Path, timeout: int) -> str:
     return f"$ (elevated) {cmd}\n{output or '(no output)'}"
 
 
-_KILL_CMD_RE = re.compile(r'\b(?:kill|pkill|killall|fuser\s+-k)\b')
+_KILL_CMD_RE = re.compile(r'\b(?:kill|pkill|killall|fuser\s+-k|taskkill|stop-process|spps)\b', re.I)
+_KILL_PYTHON_RE = re.compile(r'\b(?:pkill|killall|taskkill|stop-process|spps)\b[^|;&]*\b(?:python|uvicorn)', re.I)
 
 def _would_kill_own_server(command: str) -> bool:
     """Guards against the agent "fixing" a port collision by killing whatever
@@ -2932,7 +2952,7 @@ def _would_kill_own_server(command: str) -> bool:
         return True
     if re.search(r'\b8081\b', command):
         return True
-    return False
+    return bool(_KILL_PYTHON_RE.search(command))
 
 
 async def _run_privileged_command(command: str, cwd: Path, password: str, timeout: int = 180) -> str:
@@ -2989,6 +3009,82 @@ def _unified_diff(before: str, after: str, path: str) -> str:
     if len(text) > 4000:
         text = text[:4000] + "\n...[diff truncated]"
     return f"```diff\n{text.strip()}\n```"
+
+
+# Searches walk whole drives, so execute_tool runs these in a worker thread;
+# on the event loop they would freeze every other request until done.
+
+def _tool_search_files(args: dict) -> str:
+    pattern = args.get("pattern", "*")
+    base = Path(BASE_PROJECTS).resolve()
+    roots = _search_roots(args.get("path", ""), base)
+    if not all(_is_path_under_wide_roots(root) for root in roots):
+        return "Error: Access denied"
+
+    def matches():
+        for root in roots:
+            for entry in _safe_rglob(root):
+                rel = _rel_display(entry, base)
+                if (fnmatch(entry.name, pattern) or fnmatch(rel, pattern)) and entry.is_file():
+                    st = _safe_stat(entry)
+                    yield f"{rel} ({st.st_size if st else 0} bytes)"
+
+    results = list(itertools.islice(matches(), 50))
+    return "Found files:\n" + "\n".join(results) if results else f"No files matching '{pattern}' found."
+
+
+def _tool_find_file(args: dict) -> str:
+    fname = args.get("name", "")
+    base = Path(BASE_PROJECTS).resolve()
+    found = (_rel_display(entry, base) for root in _wide_scan_roots() for entry in _safe_rglob(root)
+             if entry.name == fname and entry.is_file())
+    results = list(itertools.islice(found, 20))
+    return "Found:\n" + "\n".join(results) if results else f"File '{fname}' not found."
+
+
+def _tool_grep_files(args: dict) -> str:
+    pattern = args.get("pattern", "")
+    try:
+        rx = re.compile(pattern)
+    except re.error as e:
+        return f"Error: invalid regex: {e}"
+    spath = args.get("path", "") or ""
+    base = Path(BASE_PROJECTS).resolve()
+    search_roots = _search_roots(spath, base)
+    for root in search_roots:
+        if not _is_path_under_wide_roots(root):
+            return "Error: Access denied"
+    if spath and not search_roots[0].exists():
+        return f"Directory not found: {spath}"
+    include = args.get("include", "") or None
+    max_results = int(args.get("max_results", 50))
+    junk = {"node_modules", ".git", ".venv", "venv", "__pycache__",
+            ".cache", "dist", "build", "target", ".gradle", ".idea", ".vscode"}
+    results = []
+    for search_path in search_roots:
+        for entry in _safe_rglob(search_path):
+            if not entry.is_file() or entry.suffix.lower() in BINARY_SUFFIXES:
+                continue
+            if junk.intersection(entry.relative_to(search_path).parts):
+                continue
+            if include and not fnmatch(entry.name, include):
+                continue
+            rel = _rel_display(entry, base)
+            try:
+                if (st := _safe_stat(entry)) and st.st_size > 2_000_000:
+                    continue
+                text = entry.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    results.append(f"{rel}:{lineno}: {line.strip()[:240]}")
+                    if len(results) >= max_results:
+                        return (f"Found {len(results)} matching line(s) "
+                                f"(hit the cap — narrow the pattern/path/include):\n" + "\n".join(results))
+    if not results:
+        return f"No matches for /{pattern}/ in {spath or 'the whole system'}"
+    return f"Found {len(results)} matching line(s):\n" + "\n".join(results)
 
 
 async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: bool = True) -> str:
@@ -3057,9 +3153,12 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             if not _is_path_under_wide_roots(target):
                 return "Error: Access denied"
             target.parent.mkdir(parents=True, exist_ok=True)
-            before = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
+            before, newline = (target.read_bytes().decode("utf-8", errors="replace"), "\n") \
+                if target.is_file() else (None, "\n")
+            if before is not None and before.count("\r\n") == before.count("\n") > 0:
+                before, newline = before.replace("\r\n", "\n"), "\r\n"
             content = req.content
-            target.write_text(content)
+            write_document(target, content, newline)
             # humanizer_academic pre-save pass (see _humanize_text): prose
             # files get AI-writing patterns stripped before the save is
             # final. The note tells the model (and the user) it happened.
@@ -3067,7 +3166,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             if _humanize_enabled() and target.suffix.lower() in PROSE_EXTS:
                 humanized = await _humanize_text(model, content)
                 if humanized != content:
-                    target.write_text(humanized)
+                    write_document(target, humanized, newline)
                     content = humanized
                     note = "\n\n[humanizer_academic skill applied before save — AI-writing patterns removed from the saved text]"
             if before is None:
@@ -3085,16 +3184,22 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
                 if req.old_string:
                     return f"Error: {req.path} doesn't exist yet. To create it, call edit_file with old_string=\"\" and new_string set to the full file content."
                 content = req.new_string
-                target.write_text(content)
+                write_document(target, content)
                 note = ""
                 if _humanize_enabled() and target.suffix.lower() in PROSE_EXTS:
                     humanized = await _humanize_text(model, content)
                     if humanized != content:
-                        target.write_text(humanized)
+                        write_document(target, humanized)
                         content = humanized
                         note = "\n\n[humanizer_academic skill applied before save — AI-writing patterns removed from the saved text]"
                 return f"Created {req.path} ({len(content)} bytes){note}"
-            before = target.read_text(encoding="utf-8", errors="replace")
+            try:
+                before, newline = read_document(target)
+            except ValueError as e:
+                return f"Error: {e}"
+            if newline == "\r\n":
+                req.old_string = req.old_string.replace("\r\n", "\n")
+                req.new_string = req.new_string.replace("\r\n", "\n")
             if req.old_string == "":
                 return (f"Error: {req.path} already exists — pass the exact text to replace in old_string "
                         f"(prefer this over rewriting the whole file).")
@@ -3117,12 +3222,12 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
                         f"First line of the match: {first_line}")
             after = before.replace(req.old_string, req.new_string) if req.replace_all else \
                 before.replace(req.old_string, req.new_string, 1)
-            target.write_text(after)
+            write_document(target, after, newline)
             note = ""
             if _humanize_enabled() and target.suffix.lower() in PROSE_EXTS:
                 humanized = await _humanize_text(model, after)
                 if humanized != after:
-                    target.write_text(humanized)
+                    write_document(target, humanized, newline)
                     after = humanized
                     note = "\n\n[humanizer_academic skill applied before save — AI-writing patterns removed from the saved text]"
             return f"Edited {req.path} ({occurrences if req.replace_all else 1} replacement(s))\n\n{_unified_diff(before, after, req.path)}{note}"
@@ -3145,7 +3250,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
 
         elif name == "generate_image":
             prompt = args.get("prompt", "")
-            async with http_client(timeout=5) as client:
+            async with http_client(timeout=PROBE_TIMEOUT) as client:
                 try:
                     r = await client.get(f"{OLLAMA}/api/tags")
                     # Same preference as /api/generate-image: generation-
@@ -3170,43 +3275,10 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             return f"Image generated. Response: {result.get('response', 'done')[:500]}"
 
         elif name == "search_files":
-            pattern = args.get("pattern", "*")
-            spath = args.get("path", "")
-            base = Path(BASE_PROJECTS).resolve()
-            for root in _search_roots(spath, base):
-                if not _is_path_under_wide_roots(root):
-                    return "Error: Access denied"
-            results = []
-            for root in _search_roots(spath, base):
-                for entry in _safe_rglob(root):
-                    if entry.is_file():
-                        rel = _rel_display(entry, base)
-                        if fnmatch(entry.name, pattern) or fnmatch(rel, pattern):
-                            st = _safe_stat(entry)
-                            results.append(f"{rel} ({st.st_size if st else 0} bytes)")
-                    if len(results) >= 50:
-                        break
-                if len(results) >= 50:
-                    break
-            if not results:
-                return f"No files matching '{pattern}' found."
-            return "Found files:\n" + "\n".join(results)
+            return await asyncio.to_thread(_tool_search_files, args)
 
         elif name == "find_file":
-            fname = args.get("name", "")
-            base = Path(BASE_PROJECTS).resolve()
-            results = []
-            for root in _wide_scan_roots():
-                for entry in _safe_rglob(root):
-                    if entry.is_file() and entry.name == fname:
-                        results.append(_rel_display(entry, base))
-                    if len(results) >= 20:
-                        break
-                if len(results) >= 20:
-                    break
-            if not results:
-                return f"File '{fname}' not found."
-            return "Found:\n" + "\n".join(results)
+            return await asyncio.to_thread(_tool_find_file, args)
 
         elif name == "get_skill":
             skill_name = args.get("name", "").strip().lower()
@@ -3216,48 +3288,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             return f"No skill named '{args.get('name', '')}' found."
 
         elif name == "grep_files":
-            pattern = args.get("pattern", "")
-            try:
-                rx = re.compile(pattern)
-            except re.error as e:
-                return f"Error: invalid regex: {e}"
-            spath = args.get("path", "") or ""
-            base = Path(BASE_PROJECTS).resolve()
-            search_roots = _search_roots(spath, base)
-            for root in search_roots:
-                if not _is_path_under_wide_roots(root):
-                    return "Error: Access denied"
-            if spath and not search_roots[0].exists():
-                return f"Directory not found: {spath}"
-            include = args.get("include", "") or None
-            max_results = int(args.get("max_results", 50))
-            junk = {"node_modules", ".git", ".venv", "venv", "__pycache__",
-                    ".cache", "dist", "build", "target", ".gradle", ".idea", ".vscode"}
-            results = []
-            for search_path in search_roots:
-                for entry in _safe_rglob(search_path):
-                    if not entry.is_file() or entry.suffix.lower() in BINARY_SUFFIXES:
-                        continue
-                    if any(part in junk for part in entry.parts):
-                        continue
-                    if include and not fnmatch(entry.name, include):
-                        continue
-                    rel = _rel_display(entry, base)
-                    try:
-                        if (st := _safe_stat(entry)) and st.st_size > 2_000_000:
-                            continue
-                        text = entry.read_text(encoding="utf-8", errors="ignore")
-                    except Exception:
-                        continue
-                    for lineno, line in enumerate(text.splitlines(), 1):
-                        if rx.search(line):
-                            results.append(f"{rel}:{lineno}: {line.strip()[:240]}")
-                            if len(results) >= max_results:
-                                return (f"Found {len(results)} matching line(s) "
-                                        f"(hit the cap — narrow the pattern/path/include):\n" + "\n".join(results))
-            if not results:
-                return f"No matches for /{pattern}/ in {spath or 'the whole system'}"
-            return f"Found {len(results)} matching line(s):\n" + "\n".join(results)
+            return await asyncio.to_thread(_tool_grep_files, args)
 
         elif name == "todo_write":
             todos = args.get("todos", [])
@@ -3333,10 +3364,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             if not index:
                 return "No search index found. Ask the user to build one from the Search tab first."
             query_emb = (await _embed_texts(DEFAULT_EMBED_MODEL, [query]))[0]
-            scored = sorted(
-                ((_cosine_sim(query_emb, e["embedding"]), e) for e in index),
-                key=lambda x: x[0], reverse=True
-            )[:5]
+            scored = await asyncio.to_thread(_rank_chunks, query_emb, index, 5)
             if not scored:
                 return "No results."
             return "\n\n".join(f"{e['path']} (score {score:.2f}):\n{e['text'][:300]}" for score, e in scored)
@@ -3369,26 +3397,17 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             if not target.exists():
                 target = base
             try:
-                proc = await asyncio.create_subprocess_shell(
-                    command,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                    cwd=str(target),
-                )
-                try:
-                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=180)
-                except asyncio.TimeoutError:
-                    proc.kill()
+                code, output = await run_shell(command, str(target), timeout=180)
+                if code is None:
                     return (f"Command timed out after 180s and was killed: {command}\n"
                              f"For long-running processes, run them in the background (e.g. append `&`) "
                              f"or break the task into smaller steps.")
-                output = stdout.decode(errors="replace") if stdout else ""
                 # Keep only the tail — install/build logs are often long and the
                 # actual error (what the agent needs to react to) is usually at
                 # the end, not the start.
                 if len(output) > 4000:
                     output = "...[truncated]...\n" + output[-4000:]
-                return f"$ {command}\n(exit code {proc.returncode})\n{output or '(no output)'}"
+                return f"$ {command}\n(exit code {code})\n{output or '(no output)'}"
             except Exception as e:
                 return f"Error running command: {e}"
 
@@ -3474,7 +3493,7 @@ async def refresh_models():
 
 @app.get("/api/models")
 async def list_models():
-    async with http_client(timeout=10) as client:
+    async with http_client(timeout=PROBE_TIMEOUT) as client:
         try:
             r = await client.get(f"{OLLAMA}/api/tags")
             data = r.json()
@@ -3487,7 +3506,7 @@ async def list_models():
 async def list_models_details():
     """Per-model context_length, used by the frontend to turn a raw token
     count into a percentage of the context window."""
-    async with http_client(timeout=10) as client:
+    async with http_client(timeout=PROBE_TIMEOUT) as client:
         try:
             r = await client.get(f"{OLLAMA}/api/tags")
             data = r.json()
@@ -3501,7 +3520,7 @@ async def list_models_details():
 
 @app.get("/api/models/lmstudio")
 async def list_lmstudio_models():
-    async with http_client(timeout=5) as client:
+    async with http_client(timeout=PROBE_TIMEOUT) as client:
         try:
             r = await client.get(f"{LMSTUDIO}/v1/models")
             data = r.json()
@@ -3514,7 +3533,7 @@ async def list_llama_cpp_models():
     # llama-server's /v1/models entries carry the id under "model"/"name"
     # (OpenAI-compatible servers use "id") — fall back across all three,
     # otherwise the Models tab's llama-cpp list is always empty.
-    async with http_client(timeout=5) as client:
+    async with http_client(timeout=PROBE_TIMEOUT) as client:
         try:
             r = await client.get(f"{LLAMA_CPP}/v1/models")
             data = r.json()
@@ -3528,7 +3547,7 @@ async def list_airllm_models():
     """The one model currently loaded into the AirLLM server (empty list
     when the server is down or idle) — the Models tab's AirLLM section and
     the model dropdown both key off this."""
-    async with http_client(timeout=5) as client:
+    async with http_client(timeout=PROBE_TIMEOUT) as client:
         try:
             r = await client.get(f"{AIRLLM}/v1/models")
             data = r.json()
@@ -3569,7 +3588,7 @@ async def unload_airllm_model():
 
 @app.get("/api/models/airllm/status")
 async def airllm_status():
-    async with http_client(timeout=5) as client:
+    async with http_client(timeout=PROBE_TIMEOUT) as client:
         try:
             r = await client.get(f"{AIRLLM}/health")
             return r.json()
@@ -3658,11 +3677,8 @@ async def _airllm_repo_size_bytes(model_id: str):
     except Exception:
         pass
     entry = next((m for m in AIRLLM_RECOMMENDED_MODELS if m["id"] == model_id), None)
-    if entry:
-        _AIRLLM_SIZE_CACHE[model_id] = entry["size_gb"] * 1024 ** 3
-        return _AIRLLM_SIZE_CACHE[model_id]
-    _AIRLLM_SIZE_CACHE[model_id] = None
-    return None
+    # Not cached: the next call may well reach Hugging Face.
+    return entry["size_gb"] * 1024 ** 3 if entry else None
 
 class AirLLMDownloadRequest(BaseModel):
     model: str
@@ -3677,7 +3693,7 @@ async def airllm_catalog():
     status = await airllm_status()
     installed = []
     if status.get("ok"):
-        async with http_client(timeout=5) as client:
+        async with http_client(timeout=PROBE_TIMEOUT) as client:
             try:
                 r = await client.get(f"{AIRLLM}/v1/airllm/installed")
                 installed = r.json().get("installed", [])
@@ -3685,8 +3701,8 @@ async def airllm_catalog():
                 installed = []
     known = {m["id"] for m in AIRLLM_RECOMMENDED_MODELS}
     models = []
-    for entry in AIRLLM_RECOMMENDED_MODELS:
-        size = await _airllm_repo_size_bytes(entry["id"])
+    sizes = await asyncio.gather(*(_airllm_repo_size_bytes(m["id"]) for m in AIRLLM_RECOMMENDED_MODELS))
+    for entry, size in zip(AIRLLM_RECOMMENDED_MODELS, sizes):
         models.append({
             "id": entry["id"], "name": entry["name"], "blurb": entry["blurb"],
             "size_gb": round(size / 1024 ** 3, 1) if size else None,
@@ -3784,7 +3800,7 @@ async def search_models(q: str, provider: str = "all"):
     if provider in ("all", "ollama"):
         try:
             async with http_client(timeout=10, follow_redirects=True) as client:
-                r = await client.get(f"https://ollama.com/search", params={"q": q},
+                r = await client.get("https://ollama.com/search", params={"q": q},
                                       headers={"User-Agent": "Mozilla/5.0"})
             # Each result is <li x-test-model>...<a href="/name">...</a></li>;
             # matching the anchor through to the closing </li> avoids needing
@@ -3863,7 +3879,7 @@ async def check_model_update(model: str):
     if "/" in model and model.split("/", 1)[0] in CLOUD_PROVIDERS:
         raise HTTPException(400, "Cloud models can't be checked against the Ollama registry")
 
-    async with http_client(timeout=10) as client:
+    async with http_client(timeout=PROBE_TIMEOUT) as client:
         try:
             r = await client.get(f"{OLLAMA}/api/tags")
             local = next((m.get("digest") for m in r.json().get("models", [])
@@ -4012,17 +4028,21 @@ async def pull_model(req: PullRequest):
         return StreamingResponse(stream_lmstudio(), media_type="application/x-ndjson")
 
     async def stream():
-        async with http_client(timeout=600) as client:
-            async with client.stream("POST", f"{OLLAMA}/api/pull",
-                                     json={"name": req.model}) as r:
-                async for line in r.aiter_lines():
-                    if line:
-                        try:
-                            if json.loads(line).get("status") == "success":
-                                _invalidate_rankings_cache()
-                        except json.JSONDecodeError:
-                            pass
+        try:
+            # No read limit: Ollama can be silent for minutes while it checks
+            # a large download.
+            async with http_client(timeout=httpx.Timeout(None, connect=10)) as client:
+                async with client.stream("POST", f"{OLLAMA}/api/pull",
+                                         json={"model": req.model, "name": req.model}) as r:
+                    await raise_for_stream(r)
+                    async for line in iter_lines(r):
+                        if not line:
+                            continue
+                        if '"success"' in line:
+                            _invalidate_rankings_cache()
                         yield line + "\n"
+        except Exception as e:
+            yield json.dumps({"status": "error", "error": f"Download failed: {e or type(e).__name__}"}) + "\n"
     return StreamingResponse(stream(), media_type="application/x-ndjson")
 
 @app.delete("/api/models/{model_name:path}")
@@ -4036,7 +4056,7 @@ async def delete_model(model_name: str, provider: str = "ollama"):
         # id) so "../../something-important" can't escape ~/.lmstudio/models.
         base = (Path.home() / ".lmstudio" / "models").resolve()
         target = (base / model_name).resolve()
-        if not target.is_relative_to(base) or not target.exists():
+        if target == base or not target.is_relative_to(base) or not target.exists():
             return {"success": False}
         try:
             if target.is_dir():
@@ -4056,8 +4076,11 @@ async def delete_model(model_name: str, provider: str = "ollama"):
         return {"success": True}
 
     async with http_client(timeout=30) as client:
-        r = await client.request("DELETE", f"{OLLAMA}/api/delete",
-                                 json={"name": model_name})
+        try:
+            r = await client.request("DELETE", f"{OLLAMA}/api/delete",
+                                     json={"model": model_name, "name": model_name})
+        except httpx.HTTPError as e:
+            return {"success": False, "error": f"Ollama is not reachable: {e}"}
         if r.status_code == 200:
             _invalidate_rankings_cache()
         return {"success": r.status_code == 200}
@@ -4143,13 +4166,14 @@ async def _test_cloud_key(provider: str, key: str) -> None:
 async def set_api_key(req: ApiKeyRequest):
     if req.provider not in CLOUD_PROVIDERS:
         raise HTTPException(400, f"Unknown provider '{req.provider}'. Valid: {', '.join(CLOUD_PROVIDERS)}")
-    keys = _load_api_keys()
     key = req.key.strip()
     if key:
         try:
             await _test_cloud_key(req.provider, key)
         except Exception as e:
             raise HTTPException(400, f"That key was rejected by {CLOUD_PROVIDERS[req.provider]['label']} — {e}")
+    keys = _stored_api_keys()
+    if key:
         keys[req.provider] = key
     else:
         keys.pop(req.provider, None)
@@ -4166,7 +4190,6 @@ async def get_expo_key_status():
 
 @app.post("/api/keys/expo")
 async def set_expo_key(req: ExpoTokenRequest):
-    keys = _load_api_keys()
     token = req.token.strip()
     if token:
         # Validated against the real eas-cli tool (confirmed live: `eas-cli
@@ -4174,16 +4197,22 @@ async def set_expo_key(req: ExpoTokenRequest):
         # bad/missing token, no auth needed to run the check itself) — same
         # "reject a bad key now, don't let it fail silently at build time"
         # reasoning as the LLM provider keys above.
-        proc = await asyncio.create_subprocess_exec(
+        proc = await spawn(
             *_win_exec_args(["npx", "--yes", "eas-cli", "whoami"]),
             env={**os.environ, "EXPO_TOKEN": token},
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
         )
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+        except asyncio.TimeoutError:
+            await kill_tree(proc)
+            raise HTTPException(504, "Checking the token with Expo took too long. Try again.")
         lines = [l for l in out.decode(errors="replace").splitlines() if not l.strip().startswith("npm warn")]
         text = "\n".join(lines).strip()
         if proc.returncode != 0 or "not logged in" in text.lower():
             raise HTTPException(400, f"That token was rejected by Expo — {text or 'unknown error'}")
+    keys = _stored_api_keys()
+    if token:
         keys["expo_token"] = token
     else:
         keys.pop("expo_token", None)
@@ -4256,85 +4285,39 @@ async def cloud_model_details():
         })
     provider_models["perplexity"] = {tier["model"]: tier for tier in pp_models}
 
-    # Anthropic: fetch models when key is configured
-    if keys.get("anthropic"):
+    # Anthropic, OpenAI and Google list their models but not their prices.
+    async def listed(provider: str, url: str, field: str, id_key: str, **request) -> None:
+        if not keys.get(provider):
+            return
         try:
             async with http_client(timeout=10) as client:
-                r = await client.get("https://api.anthropic.com/v1/models",
-                                      headers={"x-api-key": keys["anthropic"], "anthropic-version": "2023-06-01"})
-                if r.status_code == 200:
-                    am_data = r.json().get("data", [])
-                    am_models = {}
-                    for m in am_data:
-                        mid = m.get("id", "")
-                        # Use the model name as label, strip "anthropic/" prefix
-                        label = mid.replace("anthropic/", "")
-                        # Get pricing from PRICING if available
-                        pricing = PRICING.get("anthropic", {}).get(mid, {})
-                        am_models[mid] = {
-                            "input_per_mtok": pricing.get("input"),
-                            "output_per_mtok": pricing.get("output"),
-                            "is_free": pricing.get("input") == 0,
-                            "label": label,
-                        }
-                    provider_models["anthropic"] = am_models
-        except Exception:
-            provider_models["anthropic"] = {}
+                r = await client.get(url, **request)
+            r.raise_for_status()
+            entries = r.json().get(field, [])
+        except (httpx.HTTPError, ValueError):
+            return
+        models = {}
+        for entry in entries:
+            model_id = entry.get(id_key, "").removeprefix("models/")
+            rates = PRICING.get(provider, {}).get(model_id, {})
+            models[model_id] = {"model": model_id, "label": model_id,
+                                "input_per_mtok": rates.get("input"), "output_per_mtok": rates.get("output"),
+                                "is_free": rates.get("input") == 0}
+        provider_models[provider] = models
 
-    # OpenAI: fetch models when key is configured
-    if keys.get("openai"):
-        try:
-            async with http_client(timeout=10) as client:
-                r = await client.get("https://api.openai.com/v1/models",
-                                      headers={"Authorization": f"Bearer {keys['openai']}"})
-                if r.status_code == 200:
-                    oi_data = r.json().get("data", [])
-                    oi_models = {}
-                    for m in oi_data:
-                        mid = m.get("id", "")
-                        # Extract model name after "openai/"
-                        label = mid.replace("openai/", "")
-                        pricing = PRICING.get("openai", {}).get(mid, {})
-                        oi_models[mid] = {
-                            "input_per_mtok": pricing.get("input"),
-                            "output_per_mtok": pricing.get("output"),
-                            "is_free": pricing.get("input") == 0,
-                            "label": label,
-                        }
-                    provider_models["openai"] = oi_models
-        except Exception:
-            provider_models["openai"] = {}
-
-    # Google: fetch models when key is configured
-    if keys.get("google"):
-        try:
-            async with http_client(timeout=10) as client:
-                r = await client.get("https://generativelanguage.googleapis.com/v1beta/models",
-                                      params={"key": keys["google"]})
-                if r.status_code == 200:
-                    go_data = r.json().get("models", [])
-                    go_models = {}
-                    for m in go_data:
-                        mid = m.get("name", "")
-                        # Google names come back as "models/gemini-3.8-flash"
-                        label = mid.split("/", 1)[-1] if "/" in mid else mid
-                        pricing = PRICING.get("google", {}).get(mid, {})
-                        go_models[mid] = {
-                            "input_per_mtok": pricing.get("input"),
-                            "output_per_mtok": pricing.get("output"),
-                            "is_free": pricing.get("input") == 0,
-                            "label": label,
-                        }
-                    provider_models["google"] = go_models
-        except Exception:
-            provider_models["google"] = {}
+    await asyncio.gather(
+        listed("anthropic", "https://api.anthropic.com/v1/models", "data", "id",
+               headers={"x-api-key": keys.get("anthropic", ""), "anthropic-version": "2023-06-01"}),
+        listed("openai", "https://api.openai.com/v1/models", "data", "id",
+               headers={"Authorization": f"Bearer {keys.get('openai', '')}"}),
+        listed("google", "https://generativelanguage.googleapis.com/v1beta/models", "models", "name",
+               headers={"x-goog-api-key": keys.get("google", "")}))
 
     # ── Build output entries ─────────────────────────────────────────────
     out = []
     for p, meta in CLOUD_PROVIDERS.items():
         model = _cloud_model_for(p, meta)
-        live_prices = live_prices_by_provider.get(p, {})
-        rates = live_prices.get(model) or PRICING.get(p, {}).get(model) or PRICING.get(p, {}).get("default", {})
+        rates = await _live_rates(p, model) or PRICING.get(p, {}).get(model) or PRICING.get(p, {}).get("default", {})
 
         entry = {
             "provider": p, "label": meta["label"], "model": model,
@@ -4363,7 +4346,7 @@ async def get_model_staleness():
     it doesn't take a broken chat request to notice."""
     if CLOUD_MODEL_STALENESS_FILE.exists():
         try:
-            return json.loads(CLOUD_MODEL_STALENESS_FILE.read_text())
+            return json.loads(CLOUD_MODEL_STALENESS_FILE.read_text(encoding="utf-8"))
         except Exception:
             pass
     return {"checked_at": None, "stale": []}
@@ -4435,19 +4418,19 @@ async def _cached_gateway_pricing(cache_file: Path, fetcher) -> dict:
     provider's live-pricing function below — same 24h-cache shape (hand-typed
     prices drift: the DeepSeek entries in PRICING were off by 8-27% against
     live data before this existed), only the fetch-and-parse logic differs
-    per provider's response format. Returns {model_id: {"input": $/Mtok,
-    "output": $/Mtok, "is_free": bool}}."""
+    per provider's response format. Returns {model_id: {"input_per_mtok":
+    $/Mtok, "output_per_mtok": $/Mtok, "is_free": bool}}."""
     try:
         if cache_file.exists():
-            cached = json.loads(cache_file.read_text())
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
             if time.time() - cached.get("fetched_at", 0) < GATEWAY_PRICING_CACHE_TTL:
                 return cached["prices"]
     except Exception:
         pass
-    prices = await fetcher()
+    prices = await fetcher() or {}
     if prices:  # don't overwrite a good cache with an empty one from a failed fetch
         try:
-            cache_file.write_text(json.dumps({"fetched_at": time.time(), "prices": prices}))
+            cache_file.write_text(json.dumps({"fetched_at": time.time(), "prices": prices}), encoding="utf-8", newline="\n")
         except Exception:
             pass
     return prices
@@ -4702,7 +4685,7 @@ async def _validate_cloud_defaults() -> list:
         if meta["default_model"] not in live_ids:
             stale.append({"provider": p, "label": meta["label"], "configured_model": meta["default_model"]})
     try:
-        CLOUD_MODEL_STALENESS_FILE.write_text(json.dumps({"checked_at": time.time(), "stale": stale}))
+        CLOUD_MODEL_STALENESS_FILE.write_text(json.dumps({"checked_at": time.time(), "stale": stale}), encoding="utf-8", newline="\n")
     except Exception:
         pass
     if stale:
@@ -4768,7 +4751,7 @@ async def _validate_catalog() -> list:
                 unavailable.append(entry["name"])
 
     try:
-        CATALOG_STALENESS_FILE.write_text(json.dumps({"checked_at": time.time(), "unavailable": unavailable}))
+        CATALOG_STALENESS_FILE.write_text(json.dumps({"checked_at": time.time(), "unavailable": unavailable}), encoding="utf-8", newline="\n")
     except Exception:
         pass
     return unavailable
@@ -4776,7 +4759,7 @@ async def _validate_catalog() -> list:
 def _catalog_unavailable_names() -> set:
     try:
         if CATALOG_STALENESS_FILE.exists():
-            return set(json.loads(CATALOG_STALENESS_FILE.read_text()).get("unavailable", []))
+            return set(json.loads(CATALOG_STALENESS_FILE.read_text(encoding="utf-8")).get("unavailable", []))
     except Exception:
         pass
     return set()
@@ -4837,7 +4820,7 @@ def _catalog_entry_for(name: str) -> dict | None:
             return c
     return None
 
-RANKINGS_CACHE_VERSION = 3  # bump whenever the scoring formula (or _CODING_FAMILY_TIERS) changes, so a stale on-disk cache from before that change doesn't keep serving old ranks for up to 24h
+RANKINGS_CACHE_VERSION = 4  # bump whenever the scoring formula (or _CODING_FAMILY_TIERS) changes, so a stale on-disk cache from before that change doesn't keep serving old ranks for up to 24h
 MODEL_RANKINGS_CACHE_FILE = Path(__file__).parent.parent / "model_rankings_cache.json"
 
 def _invalidate_rankings_cache():
@@ -4849,6 +4832,16 @@ def _invalidate_rankings_cache():
     except Exception:
         pass
 
+async def _gather_limited(coroutines, limit: int = 8) -> list:
+    """asyncio.gather, but polite to the server being asked."""
+    gate = asyncio.Semaphore(limit)
+
+    async def run(coroutine):
+        async with gate:
+            return await coroutine
+
+    return await asyncio.gather(*(run(c) for c in coroutines))
+
 @app.get("/api/models/rankings")
 async def list_model_rankings():
     """Return ranked positions for models in each section (Local / Free / Paid).
@@ -4857,13 +4850,13 @@ async def list_model_rankings():
     OpenRouter price/recency/context signals) is a smaller tie-breaker on top
     of it. Includes rank #, score, and source list per model so the UI can
     sort and display badges."""
-    import json, time, re
+    import json, time
 
     cache_file = MODEL_RANKINGS_CACHE_FILE
     cached = None
     if cache_file.exists():
         try:
-            data = json.loads(cache_file.read_text())
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
             if data.get("cache_version") == RANKINGS_CACHE_VERSION and time.time() - data.get("fetched_at", 0) < 86400:
                 cached = data
         except Exception:
@@ -4876,20 +4869,19 @@ async def list_model_rankings():
 
     # ── 1. Local models: use Ollama installed models + pull counts ──
     try:
-        async with http_client(timeout=8) as client:
+        async with http_client(timeout=PROBE_TIMEOUT) as client:
             r = await client.get(f"{OLLAMA}/api/tags")
             ollama_data = r.json().get("models", [])
     except Exception:
         ollama_data = []
 
-    installed = {m.get("name"): m for m in ollama_data}
     # Also check config.json for installed models; the existing list_models already
     # handles the /api/models call, but we read directly here for pull counts.
     # Pull count per model from ollama.com search:
     local_models = []
-    for m in ollama_data:
+    all_pulls = await _gather_limited(_fetch_ollama_pulls(m.get("name", "")) for m in ollama_data)
+    for m, pulls in zip(ollama_data, all_pulls):
         name = m.get("name", "")
-        pulls = await _fetch_ollama_pulls(name)
         # context_length from details
         ctx = (m.get("details") or {}).get("context_length") or 0
         popularity = min(pulls / 10000, 1.0) if pulls else 0.0
@@ -4911,7 +4903,7 @@ async def list_model_rankings():
     # coding_score alone (no popularity term) — still enough to place it
     # correctly relative to everything else in the Local section.
     try:
-        async with http_client(timeout=8) as client:
+        async with http_client(timeout=PROBE_TIMEOUT) as client:
             r = await client.get(f"{LMSTUDIO}/v1/models")
             lmstudio_ids = [m["id"] for m in r.json().get("data", [])]
     except Exception:
@@ -4930,31 +4922,30 @@ async def list_model_rankings():
     # ── 2. Free/open-weight models: Ollama catalog + HuggingFace metadata ──
     # The static CATALOG is in the backend; we augment each with HF data.
     free_models = []
-    for c in CATALOG:
-        if c.get("category") not in ("uncensored", "paid"):
-            # Augment with HF downloads/likes
-            hf = await _fetch_hf_model_meta(c.get("hf_id", c["name"]))
-            popularity = 0.0
-            if hf["downloads"] > 0:
-                popularity += 0.4 * min(hf["downloads"] / 500000, 1.0)
-            if hf["likes"] > 0:
-                popularity += 0.2 * min(hf["likes"] / 5000, 1.0)
-            # also add a small ollama-pull boost if the model appears in Ollama
-            ollama_boost = next((m["score"] for m in local_models if m["name"] == c["name"]), 0)
-            popularity += 0.4 * ollama_boost
-            popularity = min(popularity, 1.0)
-            coding = _coding_score(c["name"], c)
-            score = round(0.6 * coding + 0.4 * popularity, 3)
-            free_models.append({
-                "name": c["name"],
-                "desc": c.get("desc", ""),
-                "score": score,
-                "coding_score": round(coding, 3),
-                "sources": ["hf"] + (["ollama"] if ollama_boost > 0 else []),
-                "hf_downloads": hf["downloads"],
-                "hf_likes": hf["likes"],
-                "size_gb": c.get("size_gb"),
-            })
+    rankable = [c for c in CATALOG if c.get("category") not in ("uncensored", "paid")]
+    all_meta = await _gather_limited(_fetch_hf_model_meta(c.get("hf_id", c["name"])) for c in rankable)
+    for c, hf in zip(rankable, all_meta):
+        popularity = 0.0
+        if hf["downloads"] > 0:
+            popularity += 0.4 * min(hf["downloads"] / 500000, 1.0)
+        if hf["likes"] > 0:
+            popularity += 0.2 * min(hf["likes"] / 5000, 1.0)
+        # also add a small ollama-pull boost if the model appears in Ollama
+        ollama_boost = next((m["score"] for m in local_models if m["name"] == c["name"]), 0)
+        popularity += 0.4 * ollama_boost
+        popularity = min(popularity, 1.0)
+        coding = _coding_score(c["name"], c)
+        score = round(0.6 * coding + 0.4 * popularity, 3)
+        free_models.append({
+            "name": c["name"],
+            "desc": c.get("desc", ""),
+            "score": score,
+            "coding_score": round(coding, 3),
+            "sources": ["hf"] + (["ollama"] if ollama_boost > 0 else []),
+            "hf_downloads": hf["downloads"],
+            "hf_likes": hf["likes"],
+            "size_gb": c.get("size_gb"),
+        })
 
     # ── 3. Paid/cloud models: OpenRouter signals + PRICING tier ──
     keys = _load_api_keys()
@@ -4987,12 +4978,11 @@ async def list_model_rankings():
             if "created" in or_model:
                 try:
                     created = int(or_model["created"])
-                    recency = max(0, 1_000_000_000 - (time.time() * 1000 - created)) / 1_000_000_000
+                    recency = max(0, 1 - (time.time() - created) / (365 * 86400))
                 except Exception:
                     recency = 0.5
-            tier = pricing.get("output", 0) if pricing else 0
             # Normalize: inverse price (cheaper higher), recency, context size
-            price_score = max(0, 1 - min(tier / 100, 1))  # cheaper = higher score
+            price_score = max(0, 1 - output_r / 100)  # $ per million output tokens; cheaper = higher
             ctx_score = min(ctx / 100_000, 1.0) if ctx else 0.0  # context up to 100k tokens
             secondary_score = 0.4 * price_score + 0.3 * recency + 0.3 * ctx_score
         else:
@@ -5027,7 +5017,7 @@ async def list_model_rankings():
     # Cache for 24h
     try:
         cached_json = {"rankings": rankings, "fetched_at": time.time(), "cache_version": RANKINGS_CACHE_VERSION}
-        cache_file.write_text(json.dumps(cached_json))
+        cache_file.write_text(json.dumps(cached_json), encoding="utf-8", newline="\n")
     except Exception:
         pass
 
@@ -5065,7 +5055,8 @@ def _messages_for_cloud(messages: list, slim: bool = False) -> list:
 
 
 def _usage_with_cost(provider: str, model: str, input_tokens: int, output_tokens: int,
-                     cached_tokens: int = 0, cache_write_tokens: int = 0) -> dict:
+                     cached_tokens: int = 0, cache_write_tokens: int = 0,
+                     rates: dict | None = None) -> dict:
     """Normalizes each provider's usage fields into one shape and attaches the
     estimated USD cost, computed with that provider's cached-token rates.
     Semantics differ subtly per provider and each caller below passes numbers
@@ -5074,7 +5065,7 @@ def _usage_with_cost(provider: str, model: str, input_tokens: int, output_tokens
         separate fields, each with its own rate.
       - OpenAI/Gemini: prompt tokens INCLUDE the cached subset; cached tokens
         bill at the (much cheaper) cache_read rate, the rest at full input."""
-    p = _pricing_for(provider, model)
+    p = rates or _pricing_for(provider, model)
     input_rate = p.get("input", 0.0)
     cost = 0.0
     if provider == "anthropic":
@@ -5085,7 +5076,8 @@ def _usage_with_cost(provider: str, model: str, input_tokens: int, output_tokens
     else:
         uncached = max(0, input_tokens - cached_tokens)
         cost = (uncached * input_rate
-                + cached_tokens * p.get("cache_read", 0.0)
+                # A price list without a cached rate means no known discount.
+                + cached_tokens * p.get("cache_read", input_rate if rates else 0.0)
                 + output_tokens * p.get("output", 0.0)) / 1_000_000
     return {
         "input_tokens": input_tokens,
@@ -5192,7 +5184,11 @@ async def _call_gemini(model: str, messages: list, system: str, api_key: str) ->
             output_tokens=u.get("candidatesTokenCount", 0),
             cached_tokens=u.get("cachedContentTokenCount", 0),
         )
-        parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        candidate = (data.get("candidates") or [{}])[0]
+        parts = (candidate.get("content") or {}).get("parts", [])
+        if not parts:
+            reason = (data.get("promptFeedback") or {}).get("blockReason") or candidate.get("finishReason")
+            raise RuntimeError(f"Gemini returned no answer ({reason or 'no reason given'})")
         return "".join(p.get("text", "") for p in parts), usage
 
 
@@ -5303,7 +5299,7 @@ def _register_free_llm_api_providers() -> None:
     if not _FREE_LLM_APIS_DATA.exists():
         return
     try:
-        data = json.loads(_FREE_LLM_APIS_DATA.read_text())
+        data = json.loads(_FREE_LLM_APIS_DATA.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return
     for entry in data.get("providers", []):
@@ -5330,6 +5326,21 @@ def _register_free_llm_api_providers() -> None:
 
 
 _register_free_llm_api_providers()
+
+
+async def _live_rates(provider: str, model: str) -> dict | None:
+    """What this gateway currently charges for the model, in PRICING's shape,
+    or None when it doesn't publish that."""
+    fetcher = GATEWAY_LIVE_PRICING_FETCHERS.get(provider)
+    if not fetcher:
+        return None
+    try:
+        info = (await fetcher()).get(model) or {}
+    except Exception:
+        return None
+    if info.get("input_per_mtok") is None or info.get("output_per_mtok") is None:
+        return None
+    return {"input": info["input_per_mtok"], "output": info["output_per_mtok"]}
 
 
 async def _free_models_for_provider(provider: str) -> list[str]:
@@ -5401,7 +5412,10 @@ async def _call_openai_compatible_cloud(provider: str, model: str, messages: lis
             input_tokens=u.get("prompt_tokens", 0),
             output_tokens=u.get("completion_tokens", 0),
             cached_tokens=(u.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+            rates=await _live_rates(provider, served_model),
         )
+        if isinstance(u.get("cost"), (int, float)):
+            usage["cost"] = round(u["cost"], 6)  # the gateway's own figure
         return fallback_note + (data["choices"][0]["message"]["content"] or ""), usage
     # Surface the provider's actual error message instead of dumping its raw
     # JSON body into the chat as if it were a reply.
@@ -5465,24 +5479,6 @@ def _is_airllm_model(model: str) -> bool:
     Ollama would 404 on)."""
     return model.startswith("airllm/")
 
-
-# Backend router — lazy-initialized to avoid import-order dependencies
-_backend_router: Any = None
-
-
-def _get_backend_router() -> Any:
-    """Return the global BackendRouter instance, lazily initializing it."""
-    global _backend_router
-    if _backend_router is None:
-        from backend_router import BackendRouter
-        from backend_config import get_backend_mode
-
-        _backend_router = BackendRouter(
-            mode=get_backend_mode(),  # "auto" unless config.json sets "backend"
-            ktransformers_force_install=False,
-            unattended_install=False,
-        )
-    return _backend_router
 
 def _local_openai_compatible_backend(model: str) -> tuple[str, str] | None:
     """(base_url, model_id) for the three local OpenAI-compatible servers
@@ -5590,7 +5586,7 @@ async def _stream_openai_compatible_chat(base_url: str, model_id: str, messages:
                                    "input": args_frag}
                 usage_field = data.get("usage")
                 if usage_field:
-                    yield {"type": "usage", "usage": _normalize_provider_usage(usage_field)}
+                    yield {"type": "usage", "usage": normalize_usage(usage_field)}
     for state in _pending_tool_calls.values():
         yield {"type": "tool_use_stop",
                "id": state["id"] or state["name"],
@@ -5651,54 +5647,6 @@ async def _llm_complete(model: str, messages: list, timeout: int = 120) -> str:
         r = await client.post(f"{OLLAMA}/api/chat", json={"model": model, "messages": messages, "stream": False})
         r.raise_for_status()
         return r.json().get("message", {}).get("content", "")
-
-
-async def _generate_with_backend(backend: Any, model_id: str, messages: list, timeout: int) -> str:
-    """Generate text using the selected inference backend.
-
-    This is a unified wrapper that calls the backend's generate method
-    and returns the completed text. The caller does not need to know
-    which backend is active — AirLLM, KTransformers, or any future
-    backend.
-
-    Parameters
-    ----------
-    backend : InferenceBackend
-        The selected backend instance.
-    model_id : str
-        The model identifier.
-    messages : list
-        The conversation messages.
-    timeout : int
-        Timeout in seconds for the generation call.
-
-    Returns
-    -------
-    str
-        The generated text completion.
-    """
-    # Try non-streaming generation first
-    try:
-        result = await backend.generate(model_id, messages, stream=False, temperature=0.2)
-        if isinstance(result, str):
-            return result
-    except Exception as e:
-        logger.warning("Non-streaming generation failed for backend %s: %s", backend.__class__.__name__, e)
-
-    # Fallback: try streaming and accumulate
-    try:
-        accumulated = ""
-        async for event in backend.generate_stream(model_id, messages, stream=True, temperature=0.2):
-            if event.get("type") == "token" and event.get("content"):
-                accumulated += event["content"]
-            # Note: usage events are handled by the caller if needed
-        if accumulated:
-            return accumulated
-    except Exception as e:
-        logger.warning("Streaming generation failed for backend %s: %s", backend.__class__.__name__, e)
-
-    # Last resort: return empty string
-    return ""
 
 
 async def _stream_chat_ndjson(model: str, messages: list, timeout: int = 600):
@@ -6202,6 +6150,11 @@ def _lsp_registry():
         merged.setdefault(name, {}).update(over)
     return merged
 
+def _resolved_command(command: list) -> list:
+    """Windows starts npm's tools (.cmd files) only by their full name."""
+    return [shutil.which(command[0]) or command[0], *command[1:]]
+
+
 class _LspClient:
     """Minimal async JSON-RPC/LSP client over stdio: enough protocol to
     initialize a server, push didOpen/didChange, and collect its
@@ -6222,11 +6175,11 @@ class _LspClient:
 
     async def start(self, root_path: str | None = None):
         self.proc = await asyncio.create_subprocess_exec(
-            *self.command,
+            *_resolved_command(self.command),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        asyncio.get_event_loop().create_task(self._read_loop())
+        self._tasks = {asyncio.create_task(self._read_loop())}
         root = Path(root_path).resolve() if root_path else Path(BASE_PROJECTS).resolve()
         params = {
             "processId": os.getpid(),
@@ -6260,7 +6213,10 @@ class _LspClient:
         return await asyncio.wait_for(fut, timeout)
 
     def _notify(self, method, params):
-        asyncio.get_event_loop().create_task(self._send({"jsonrpc": "2.0", "method": method, "params": params}))
+        # asyncio only keeps weak references, so hold on to it until it's done.
+        task = asyncio.create_task(self._send({"jsonrpc": "2.0", "method": method, "params": params}))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def _read_loop(self):
         try:
@@ -6294,6 +6250,9 @@ class _LspClient:
                         ev.set()
         except Exception:
             self.dead = True
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(ConnectionResetError("The language server stopped"))
 
     def push_text(self, uri, text, language_id):
         """didOpen the first time we touch a file, didChange with the full
@@ -6459,13 +6418,13 @@ async def _lsp_handshake(spec: dict, timeout: float = 20.0, spawn=None):
                     break
                 key, _, val = text.partition(":")
                 headers[key.strip().lower()] = val.strip()
-            body = await asyncio.wait_for(proc.stdout.read(int(headers["content-length"])), to)
+            body = await asyncio.wait_for(proc.stdout.readexactly(int(headers["content-length"])), to)
             msg = json.loads(body)
             if msg.get("id") == expect_id:
                 return msg
 
     try:
-        proc = await spawn(*spec["command"], stdin=asyncio.subprocess.PIPE,
+        proc = await spawn(*_resolved_command(spec["command"]), stdin=asyncio.subprocess.PIPE,
                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
     except Exception as e:
         return False, f"spawn failed: {type(e).__name__}: {str(e)[:150]}", int((time.monotonic() - t0) * 1000)
@@ -6528,20 +6487,18 @@ async def lsp_check(req: LspCheckRequest):
         return {"ok": False, "servers": [],
                 "error": "LSP is disabled — set \"lsp\": true in config.json"}
     names = req.servers or list(registry)
-    results = []
-    for name in names:
+
+    async def check(name: str) -> dict:
         spec = registry.get(name)
         if not spec:
-            results.append({"name": name, "ok": False, "error": "unknown server"})
-            continue
+            return {"name": name, "ok": False, "error": "unknown server"}
         missing = _lsp_missing(spec)
         if missing:
-            results.append({"name": name, "ok": False,
-                            "error": f"not installed: {', '.join(missing)}"})
-            continue
+            return {"name": name, "ok": False, "error": f"not installed: {', '.join(missing)}"}
         ok, detail, ms = await _lsp_handshake(spec)
-        results.append({"name": name, "ok": ok, "detail": detail, "ms": ms,
-                        "error": "" if ok else detail})
+        return {"name": name, "ok": ok, "detail": detail, "ms": ms, "error": "" if ok else detail}
+
+    results = await asyncio.gather(*(check(name) for name in names))
     return {"ok": all(r["ok"] for r in results), "servers": results}
 
 
@@ -6575,8 +6532,11 @@ async def _installed_lsp_version(cmd: list | None, version_re: str) -> str | Non
         return None
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+            *_resolved_command(cmd), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        finally:
+            await kill_tree(proc)
         text = out.decode(errors="replace").strip()
         m = re.search(version_re, text)
         return m.group(1) if m else (text.splitlines()[0] if text else None)
@@ -6591,33 +6551,32 @@ async def _check_lsp_updates() -> list:
     "something changed upstream" without needing a version-scheme parser per
     ecosystem (cargo crate versions, PyPI versions, and npm versions don't
     all follow the same rules anyway)."""
-    results = []
-    async with http_client(timeout=10) as client:
-        for name, src in LSP_UPDATE_SOURCES.items():
-            installed = await _installed_lsp_version(src["version_cmd"], src["version_re"])
-            latest = None
+    def published_at(src: dict) -> str:
+        return {"github": f"https://api.github.com/repos/{src.get('repo')}/releases/latest",
+                "pypi": f"https://pypi.org/pypi/{src.get('package')}/json",
+                "npm": f"https://registry.npmjs.org/{src.get('package')}/latest"}[src["kind"]]
+
+    async def check(client, name: str, src: dict) -> dict:
+        async def latest_version():
             try:
-                if src["kind"] == "github":
-                    r = await client.get(f"https://api.github.com/repos/{src['repo']}/releases/latest",
-                                          headers={"Accept": "application/vnd.github+json"})
-                    if r.status_code == 200:
-                        latest = r.json().get("tag_name", "").lstrip("v")
-                elif src["kind"] == "pypi":
-                    r = await client.get(f"https://pypi.org/pypi/{src['package']}/json")
-                    if r.status_code == 200:
-                        latest = r.json().get("info", {}).get("version")
-                elif src["kind"] == "npm":
-                    r = await client.get(f"https://registry.npmjs.org/{src['package']}/latest")
-                    if r.status_code == 200:
-                        latest = r.json().get("version")
-            except Exception:
-                latest = None
-            results.append({
-                "name": name, "installed": installed, "latest": latest,
-                "update_available": bool(installed and latest and installed != latest),
-            })
+                r = await client.get(published_at(src))
+                r.raise_for_status()
+                data = r.json()
+            except (httpx.HTTPError, ValueError):
+                return None
+            if src["kind"] == "github":
+                return data.get("tag_name", "").lstrip("v")
+            return data.get("info", {}).get("version") if src["kind"] == "pypi" else data.get("version")
+
+        installed, latest = await asyncio.gather(
+            _installed_lsp_version(src["version_cmd"], src["version_re"]), latest_version())
+        return {"name": name, "installed": installed, "latest": latest,
+                "update_available": bool(installed and latest and installed != latest)}
+
+    async with http_client(timeout=10) as client:
+        results = await asyncio.gather(*(check(client, n, s) for n, s in LSP_UPDATE_SOURCES.items()))
     try:
-        LSP_STALENESS_FILE.write_text(json.dumps({"checked_at": time.time(), "servers": results}))
+        LSP_STALENESS_FILE.write_text(json.dumps({"checked_at": time.time(), "servers": results}), encoding="utf-8", newline="\n")
     except Exception:
         pass
     return results
@@ -6626,7 +6585,7 @@ async def _check_lsp_updates() -> list:
 async def lsp_staleness():
     if LSP_STALENESS_FILE.exists():
         try:
-            return json.loads(LSP_STALENESS_FILE.read_text())
+            return json.loads(LSP_STALENESS_FILE.read_text(encoding="utf-8"))
         except Exception:
             pass
     return {"checked_at": None, "servers": []}
@@ -6741,23 +6700,6 @@ def _should_auto_compact(conv: list, usage: dict | None, window: int,
         return False
     used = (usage.get("prompt_eval_count") or 0) + (usage.get("eval_count") or 0)
     return used > window * 0.75 and len(conv) >= 10 and turns_since_compact >= 3
-
-
-def _normalize_provider_usage(raw: dict) -> dict:
-    """Normalize a provider's token-usage dict onto Ollama's
-    prompt_eval_count/eval_count keys, whichever shape it arrived in:
-    Ollama-native (already prompt_eval_count/eval_count), OpenAI-compatible
-    (prompt_tokens/completion_tokens, used by LM Studio/llama.cpp/OpenAI),
-    or Anthropic-style (input_tokens/output_tokens). Auto-compaction and the
-    token-usage UI both key off prompt_eval_count/eval_count, so every
-    provider path needs to land there regardless of what it's called
-    upstream — previously each streaming branch computed this inline, with
-    its own copy of the same two-key mapping."""
-    if not raw:
-        return {}
-    prompt = raw.get("prompt_eval_count", raw.get("prompt_tokens", raw.get("input_tokens", 0)))
-    completion = raw.get("eval_count", raw.get("completion_tokens", raw.get("output_tokens", 0)))
-    return {**raw, "prompt_eval_count": prompt, "eval_count": completion}
 
 
 def _native_tool_call_to_fence(call: dict) -> str:
@@ -6914,7 +6856,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
                 # cloud usage into the same shape, keeping the extra cost /
                 # cached-token fields alongside for the cost display.
                 if cloud_usage:
-                    usage = _normalize_provider_usage(cloud_usage)
+                    usage = normalize_usage(cloud_usage)
                 yield {"type": "token", "content": response_text}
             elif local_backend:
                 # LM Studio / llama.cpp / AirLLM all share one
@@ -6985,7 +6927,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
                                     yield {"type": "tool_use_start", "name": native_call["name"], "id": native_call["id"]}
                                     yield {"type": "tool_use_delta", "id": native_call["id"], "input": args}
                             if data.get("done") and isinstance(data.get("prompt_eval_count"), int):
-                                usage = _normalize_provider_usage(
+                                usage = normalize_usage(
                                     {"prompt_eval_count": data["prompt_eval_count"],
                                      "eval_count": data.get("eval_count", 0)})
                 if native_call:
@@ -7364,8 +7306,13 @@ async def link_local_model(req: LinkLocalModelRequest):
     if not dest.exists():
         try:
             dest.symlink_to(src)
-        except OSError as e:
-            raise HTTPException(500, f"Could not link: {e}")
+        except OSError:
+            # Windows only lets administrators and developers make symlinks.
+            # A hard link does the same job when both are on one drive.
+            try:
+                os.link(src, dest)
+            except OSError as e:
+                raise HTTPException(500, f"Could not link: {e}. Move the file to the same drive as LM Studio's models folder and try again.")
     _invalidate_rankings_cache()
     return {"success": True, "linked_as": f"local-disk/{src.parent.name}/{src.name}"}
 
@@ -7433,6 +7380,14 @@ async def analyze_apk(req: ApkAnalyzeRequest):
         raise HTTPException(404, "Not an existing .apk file")
 
     def _analyze():
+        # Imported here because it adds a second to every start otherwise.
+        from androguard.core.apk import APK as AndroguardAPK
+        from androguard.misc import AnalyzeAPK
+        # androguard logs every parsed manifest tag at DEBUG via loguru (not
+        # stdlib logging), which would flood the console.
+        from loguru import logger as apk_logger
+        apk_logger.remove()
+
         a = AndroguardAPK(str(target))
         info = {
             "package": a.get_package(),
@@ -7724,7 +7679,7 @@ def set_summary(session_id: str, data: dict = Body(...)):
 def load_config() -> dict:
     if CONFIG_FILE.exists():
         try:
-            return json.loads(CONFIG_FILE.read_text())
+            return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, ValueError) as e:
             # A half-written or corrupted file would 500 every endpoint that
             # reads config. Repair from the last known-good backup instead of
@@ -7732,8 +7687,8 @@ def load_config() -> dict:
             logger.error("config.json is unreadable (%s); trying %s", e, CONFIG_BACKUP_FILE.name)
             if CONFIG_BACKUP_FILE.exists():
                 try:
-                    backup = json.loads(CONFIG_BACKUP_FILE.read_text())
-                    CONFIG_FILE.write_text(json.dumps(backup, indent=2))
+                    backup = json.loads(CONFIG_BACKUP_FILE.read_text(encoding="utf-8"))
+                    atomic_write(CONFIG_FILE, json.dumps(backup, indent=2))
                     logger.warning("Restored config.json from backup")
                     return backup
                 except (json.JSONDecodeError, ValueError, OSError):
@@ -7748,15 +7703,13 @@ def write_config(cfg: dict):
         # only if it's valid JSON, so a corrupt file can't poison the backup.
         if CONFIG_FILE.exists():
             try:
-                current = CONFIG_FILE.read_text()
+                current = CONFIG_FILE.read_text(encoding="utf-8")
                 json.loads(current)
-                CONFIG_BACKUP_FILE.write_text(current)
+                atomic_write(CONFIG_BACKUP_FILE, current)
             except (json.JSONDecodeError, ValueError, OSError):
                 pass
         # Atomic replace: a crash mid-write leaves the old file intact.
-        tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
-        tmp.write_text(payload)
-        os.replace(tmp, CONFIG_FILE)
+        atomic_write(CONFIG_FILE, payload)
     except (OSError, IOError) as e:
         raise HTTPException(status_code=500, detail=f"Failed to write config: {e}")
 
@@ -7917,7 +7870,7 @@ async def save_project(req: SaveProjectRequest):
             refused.append(rel_path.strip())
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content.strip() + "\n")
+        target.write_text(content.strip() + "\n", encoding="utf-8", newline="\n")
         saved.append(str(target.relative_to(project_dir)))
 
     # The prompt asks the model to credit AI Copper Maker somewhere in the app's own
@@ -7931,10 +7884,10 @@ async def save_project(req: SaveProjectRequest):
     readme_rel = next((p for p in saved if Path(p).name.lower() == "readme.md"), None)
     if readme_rel:
         readme_path = project_dir / readme_rel
-        readme_path.write_text(readme_path.read_text() + ATTRIBUTION)
+        readme_path.write_text(readme_path.read_text(encoding="utf-8") + ATTRIBUTION, encoding="utf-8", newline="\n")
     else:
         readme_path = project_dir / "README.md"
-        readme_path.write_text(f"# {req.app_name}\n{ATTRIBUTION}")
+        readme_path.write_text(f"# {req.app_name}\n{ATTRIBUTION}", encoding="utf-8", newline="\n")
         saved.append("README.md")
 
     return {"saved": saved, "project_dir": str(project_dir), "file_count": len(saved),
@@ -8222,7 +8175,7 @@ async def load_project(req: LoadProjectRequest):
         if not st or st.st_size > MAX_LOAD_FILE_BYTES:
             continue
         try:
-            content = f.read_text()
+            content = f.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
             continue  # skip binary/unreadable files (images, lockfiles, etc.)
         rel = f.relative_to(project_dir)
@@ -8269,15 +8222,15 @@ def _load_json_list(path: Path) -> list:
     in-place mutation (e.g. list.append) silently corrupt what every other
     caller reads next, cache hit or not."""
     try:
-        mtime = path.stat().st_mtime
+        stat = path.stat()
+        mtime = (stat.st_mtime_ns, stat.st_size)
     except OSError:
         return []
     cached = _JSON_LIST_CACHE.get(str(path))
     if cached is not None and cached[0] == mtime:
         return list(cached[1])
-    try:
-        data = json.loads(path.read_text())
-    except json.JSONDecodeError:
+    data = read_json(path, [])
+    if not isinstance(data, list):
         data = []
     _JSON_LIST_CACHE[str(path)] = (mtime, data)
     return list(data)
@@ -8291,46 +8244,40 @@ def _load_skill_content(skill_name: str) -> str:
     return ""
 
 def _save_json_list(path: Path, data: list):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    atomic_write(path, json.dumps(data, indent=2), private=True)
+
+_WINDOWS_NOTIFY = """
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$icon = New-Object System.Windows.Forms.NotifyIcon
+$icon.Icon = [System.Drawing.SystemIcons]::Information
+$icon.Visible = $true
+$icon.ShowBalloonTip(5000, $env:ACM_TITLE, $env:ACM_BODY, 'Info')
+Start-Sleep -Seconds 5
+$icon.Dispose()
+"""
 
 def _notify(title: str, body: str):
-    """Best-effort desktop notification. Linux uses libnotify (notify-send);
-    Windows has no equivalent CLI, so it shells a WinForms balloon tip via
-    powershell instead (no extra module needed — System.Windows.Forms ships
-    with .NET Framework on every Windows install). UNVERIFIED on Windows —
-    written without a Windows machine to test against. No-ops silently if
-    the notifier isn't available (headless/service context, other OS,
-    etc.) — a missing notification should never break the underlying
-    operation."""
-    try:
-        if HOST_ENV["system"] == "Windows":
-            # Escape single quotes for embedding into the PowerShell single-quoted strings below.
-            esc_title = title.replace("'", "''")
-            esc_body = body.replace("'", "''")
-            ps = (
-                "Add-Type -AssemblyName System.Windows.Forms; "
-                "$ni = New-Object System.Windows.Forms.NotifyIcon; "
-                "$ni.Icon = [System.Drawing.SystemIcons]::Information; "
-                "$ni.Visible = $true; "
-                f"$ni.BalloonTipTitle = '{esc_title}'; "
-                f"$ni.BalloonTipText = '{esc_body}'; "
-                "$ni.ShowBalloonTip(5000); "
-                "Start-Sleep -Seconds 5; "
-                "$ni.Dispose()"
-            )
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                timeout=10, check=False,
-            )
-        else:
-            subprocess.run(["notify-send", title, body], timeout=5, check=False)
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        pass
+    """Best-effort desktop notification: notify-send on Linux, a balloon tip
+    on Windows. Runs in the background, and does nothing where neither is
+    available, since a missing notification must never break the operation
+    it reports on."""
+    title, body = title[:200] or "AI Copper Maker", body[:1000] or " "
+
+    def show():
+        try:
+            if HOST_ENV["system"] == "Windows":
+                # The text can come from an email, so it is handed over as
+                # data. Quoting it into the script would let a crafted
+                # subject line run commands.
+                subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_NOTIFY],
+                               env={**os.environ, "ACM_TITLE": title, "ACM_BODY": body}, timeout=20, check=False,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.run(["notify-send", "--", title, body], timeout=5, check=False)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+
+    threading.Thread(target=show, daemon=True).start()
 
 def _redact_account(acc: dict) -> dict:
     out = {k: v for k, v in acc.items() if k != "app_password"}
@@ -8381,13 +8328,13 @@ def _sweep_oauth_temp(max_age: int = 900):
 def _load_google_oauth() -> dict:
     if GOOGLE_OAUTH_FILE.exists():
         try:
-            return json.loads(GOOGLE_OAUTH_FILE.read_text())
+            return json.loads(GOOGLE_OAUTH_FILE.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             pass
     return {"client_id": "", "client_secret": "", "accounts": []}
 
 def _save_google_oauth(data: dict):
-    GOOGLE_OAUTH_FILE.write_text(json.dumps(data, indent=2))
+    GOOGLE_OAUTH_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
     try:
         os.chmod(GOOGLE_OAUTH_FILE, 0o600)
     except OSError:
@@ -8459,7 +8406,7 @@ async def google_oauth_callback(request: Request, code: str = "", state: str = "
             "redirect_uri": _google_redirect_uri(request),
         })
         if r.status_code != 200:
-            return RedirectResponse(f"/?google_oauth_error=token_exchange_failed")
+            return RedirectResponse("/?google_oauth_error=token_exchange_failed")
         tokens = r.json()
         access_token = tokens["access_token"]
         refresh_token = tokens.get("refresh_token", "")
@@ -8602,9 +8549,9 @@ def _parse_autoconfig_xml(xml_text: str) -> dict | None:
             "imap_port": int(incoming.findtext("port", "993")),
             "smtp_host": outgoing.findtext("hostname", ""),
             "smtp_port": int(outgoing.findtext("port", "587")),
-            "smtp_ssl": incoming.findtext("socketType", "") == "SSL",
+            "smtp_ssl": outgoing.findtext("socketType", "") == "SSL",
         }
-    except ET.ParseError:
+    except (ET.ParseError, ValueError):
         return None
 
 async def _autoconfig_lookup(domain: str) -> dict | None:
@@ -8781,8 +8728,19 @@ def _decode_mime(value: str) -> str:
         return ""
     out = ""
     for text, enc in decode_header(value):
-        out += text.decode(enc or "utf-8", errors="replace") if isinstance(text, bytes) else text
+        if isinstance(text, bytes):
+            try:
+                text = text.decode(enc or "utf-8", errors="replace")
+            except LookupError:  # a charset Python has never heard of
+                text = text.decode("utf-8", errors="replace")
+        out += text
     return out
+
+def _html_to_text(markup: str) -> str:
+    markup = re.sub(r"(?is)<(script|style|head)\b.*?</\1\s*>", " ", markup)
+    markup = re.sub(r"(?i)<br\s*/?>|</(p|div|tr|li|h[1-6])>", "\n", markup)
+    text = html.unescape(re.sub(r"<[^>]+>", " ", markup))
+    return re.sub(r"\n\s*\n+", "\n\n", re.sub(r"[ \t\xa0]+", " ", text))
 
 def _extract_body(msg) -> str:
     if msg.is_multipart():
@@ -8795,15 +8753,63 @@ def _extract_body(msg) -> str:
         for part in msg.walk():
             if part.get_content_type() == "text/html" and "attachment" not in str(part.get("Content-Disposition", "")):
                 try:
-                    html = part.get_payload(decode=True).decode(part.get_content_charset() or "utf-8", errors="replace")
-                    return re.sub(r"<[^>]+>", " ", html)
+                    markup = part.get_payload(decode=True).decode(part.get_content_charset() or "utf-8", errors="replace")
+                    return _html_to_text(markup)
                 except Exception:
                     continue
         return ""
     try:
-        return msg.get_payload(decode=True).decode(msg.get_content_charset() or "utf-8", errors="replace")
+        text = msg.get_payload(decode=True).decode(msg.get_content_charset() or "utf-8", errors="replace")
+        return _html_to_text(text) if msg.get_content_type() == "text/html" else text
     except Exception:
         return str(msg.get_payload())
+
+# Messages are always addressed by UID. The plain sequence numbers IMAP also
+# offers shift whenever anything is deleted, on any device, so an action sent
+# a moment later would hit a different message.
+
+def _imap_mailbox(name: str) -> str:
+    """A folder name as an IMAP argument: modified UTF-7 (see
+    _decode_imap_utf7), then quoted, since real names contain spaces."""
+    out, pending = "", ""
+
+    def flush() -> str:
+        encoded = base64.b64encode(pending.encode("utf-16-be")).decode().rstrip("=")
+        return f"&{encoded.replace('/', ',')}-" if pending else ""
+
+    for ch in name:
+        if " " <= ch <= "~":
+            out, pending = out + flush() + ("&-" if ch == "&" else ch), ""
+        else:
+            pending += ch
+    out += flush()
+    return '"' + out.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+def _imap_select(imap, folder: str, readonly: bool = False):
+    status, data = imap.select(_imap_mailbox(folder or "INBOX"), readonly=readonly)
+    if status != "OK":
+        raise RuntimeError(f"Could not open the folder {folder}: {data[0]!r}")
+
+def _imap_uids(imap) -> list[bytes]:
+    status, data = imap.uid("SEARCH", None, "ALL")
+    return data[0].split() if status == "OK" and data and data[0] else []
+
+def _imap_supports(imap, capability: str) -> bool:
+    """Asked after signing in: servers often announce more by then."""
+    try:
+        status, data = imap.capability()
+        return status == "OK" and capability in b" ".join(data).decode("ascii", "replace").upper().split()
+    except (imaplib.IMAP4.error, AttributeError):
+        return capability in imap.capabilities
+
+def _imap_remove(imap, uids: str):
+    """Delete messages for good. Plain EXPUNGE would also remove messages
+    another mail program had marked, so it is only the fallback."""
+    imap.uid("STORE", uids, "+FLAGS", "(\\Deleted)")
+    if _imap_supports(imap, "UIDPLUS"):
+        imap.uid("EXPUNGE", uids)
+    else:
+        imap.expunge()
 
 def _imap_login(imap: imaplib.IMAP4_SSL, account: dict, access_token: str = ""):
     """Branches on how this account authenticates — Google Sign-In accounts
@@ -8821,32 +8827,36 @@ def _imap_fetch(account: dict, folder: str, limit: int, access_token: str = "") 
     messages = []
     with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
         _imap_login(imap, account, access_token)
-        imap.select(folder or "INBOX")
-        status, data = imap.search(None, "ALL")
-        if status != "OK" or not data or not data[0]:
+        _imap_select(imap, folder, readonly=True)
+        uids = _imap_uids(imap)[-limit:] if limit > 0 else []
+        if not uids:
             return []
-        ids = data[0].split()[-limit:]
-        for uid_ in reversed(ids):
-            # FLAGS alongside RFC822 in one round trip — msg_data[0] stays the
-            # same (meta-line, raw-bytes) tuple imaplib always returns for a
-            # single fetched item, just with the FLAGS list folded into the
-            # meta line instead of a second server round trip per message.
-            status, msg_data = imap.fetch(uid_, "(FLAGS RFC822)")
-            if status != "OK" or not msg_data or not msg_data[0]:
+        # PEEK, because looking at the list must not mark mail as read.
+        status, data = imap.uid("FETCH", b",".join(uids).decode(), "(UID FLAGS BODY.PEEK[])")
+        if status != "OK":
+            raise RuntimeError("The mail server did not return the messages")
+        for i, item in enumerate(data):
+            if not isinstance(item, tuple):
                 continue
-            meta, raw = msg_data[0]
-            unread = b"\\Seen" not in (meta or b"")
+            meta, raw = item
+            # Servers may send the flags after the message as well as before.
+            if i + 1 < len(data) and isinstance(data[i + 1], bytes):
+                meta += data[i + 1]
+            uid_match = re.search(rb"UID (\d+)", meta)
+            if not uid_match:
+                continue
             msg = message_from_bytes(raw)
             body = _extract_body(msg)
             messages.append({
-                "uid": uid_.decode(),
+                "uid": uid_match.group(1).decode(),
                 "subject": _decode_mime(msg.get("Subject", "")),
                 "from": _decode_mime(msg.get("From", "")),
                 "date": msg.get("Date", ""),
                 "preview": body.strip()[:200],
                 "body": body.strip()[:20000],
-                "unread": unread,
+                "unread": b"\\Seen" not in meta,
             })
+    messages.sort(key=lambda m: int(m["uid"]), reverse=True)
     return messages
 
 @app.get("/api/email/{account_id}/messages")
@@ -8901,7 +8911,7 @@ def _imap_list_folders(account: dict, access_token: str = "") -> list:
                 continue
             # A LIST response line looks like: (\HasNoChildren) "/" "INBOX"
             # — the folder name is always the last quoted (or bare) token.
-            decoded = entry.decode(errors="replace")
+            decoded = (b" ".join(entry) if isinstance(entry, tuple) else entry).decode(errors="replace")
             match = re.search(r'"([^"]*)"\s*$', decoded)
             raw_names.append(match.group(1) if match else decoded.rsplit(" ", 1)[-1])
 
@@ -8941,9 +8951,8 @@ async def get_email_folders(account_id: str):
 def _imap_delete(account: dict, folder: str, uid: str, access_token: str = ""):
     with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
         _imap_login(imap, account, access_token)
-        imap.select(folder or "INBOX")
-        imap.store(uid, "+FLAGS", "\\Deleted")
-        imap.expunge()
+        _imap_select(imap, folder)
+        _imap_remove(imap, uid)
 
 @app.delete("/api/email/{account_id}/messages/{uid}")
 async def delete_email_message(account_id: str, uid: str, folder: str = "INBOX"):
@@ -8959,8 +8968,8 @@ async def delete_email_message(account_id: str, uid: str, folder: str = "INBOX")
 def _imap_mark_read(account: dict, folder: str, uid: str, access_token: str = ""):
     with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
         _imap_login(imap, account, access_token)
-        imap.select(folder or "INBOX")
-        imap.store(uid, "+FLAGS", "\\Seen")
+        _imap_select(imap, folder)
+        imap.uid("STORE", uid, "+FLAGS", "(\\Seen)")
 
 @app.post("/api/email/{account_id}/messages/{uid}/read")
 async def mark_email_read(account_id: str, uid: str, folder: str = "INBOX"):
@@ -8993,17 +9002,16 @@ def _imap_archive(account: dict, folder: str, uid: str, access_token: str = "") 
 
     with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
         _imap_login(imap, account, access_token)
-        imap.select(folder or "INBOX")
-        # IMAP MOVE (RFC 6851) first — one round trip, supported by Gmail and
-        # every mainstream provider this app lists. COPY + mark-deleted +
-        # EXPUNGE is the fallback for a server that predates it.
-        typ, _ = imap.uid("MOVE", uid, f'"{target}"')
+        _imap_select(imap, folder)
+        # IMAP MOVE (RFC 6851) is one round trip and supported by every
+        # mainstream provider; copy-then-delete is for servers without it.
+        mailbox = _imap_mailbox(target)
+        can_move = _imap_supports(imap, "MOVE")
+        typ, _ = imap.uid("MOVE" if can_move else "COPY", uid, mailbox)
         if typ != "OK":
-            typ, _ = imap.uid("COPY", uid, f'"{target}"')
-            if typ != "OK":
-                raise ValueError(f"Could not move this message to {target}")
-            imap.uid("STORE", uid, "+FLAGS", "(\\Deleted)")
-            imap.expunge()
+            raise ValueError(f"Could not move this message to {target}")
+        if not can_move:
+            _imap_remove(imap, uid)
     return target
 
 @app.post("/api/email/{account_id}/messages/{uid}/archive")
@@ -9026,16 +9034,11 @@ def _imap_empty_folder(account: dict, folder: str, access_token: str = "") -> in
     segment, since real folder names contain "/" (e.g. "[Gmail]/Bin")."""
     with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
         _imap_login(imap, account, access_token)
-        imap.select(folder or "INBOX")
-        status, data = imap.search(None, "ALL")
-        if status != "OK" or not data or not data[0]:
-            return 0
-        ids = data[0].split()
-        if not ids:
-            return 0
-        imap.store(b",".join(ids), "+FLAGS", "\\Deleted")
-        imap.expunge()
-        return len(ids)
+        _imap_select(imap, folder)
+        uids = [uid.decode() for uid in _imap_uids(imap)]
+        for start in range(0, len(uids), 500):  # servers limit the command length
+            _imap_remove(imap, ",".join(uids[start:start + 500]))
+        return len(uids)
 
 @app.post("/api/email/{account_id}/folders/empty")
 async def empty_email_folder(account_id: str, folder: str):
@@ -9048,44 +9051,46 @@ async def empty_email_folder(account_id: str, folder: str):
         raise HTTPException(502, f"IMAP error: {e}")
 
 
-def _imap_count_new(account: dict, last_seen_uid, access_token: str = "") -> tuple:
-    """Cheap poll: just counts UIDs greater than the last one we saw, no
-    fetch of message bodies. Returns (new_count, latest_uid_str)."""
+def _imap_count_new(account: dict, seen: str | None, access_token: str = "") -> tuple[int, str | None]:
+    """How many messages arrived since `seen`, and the new marker to pass
+    next time. The marker is "<uidvalidity>:<highest uid>"; when the server
+    renumbers a mailbox the first part changes and counting starts afresh."""
     with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
         _imap_login(imap, account, access_token)
-        imap.select("INBOX")
-        status, data = imap.search(None, "ALL")
-        if status != "OK" or not data or not data[0]:
-            return 0, None
-        ids = data[0].split()
-        if not ids:
-            return 0, None
-        latest = ids[-1].decode()
-        if last_seen_uid is None:
-            return 0, latest  # first check on this account — establish a baseline, don't spam
-        try:
-            new_count = sum(1 for i in ids if int(i) > int(last_seen_uid))
-        except ValueError:
-            new_count = 0
-        return new_count, latest
+        _imap_select(imap, "INBOX", readonly=True)
+        validity = (imap.response("UIDVALIDITY")[1] or [b"0"])[0] or b"0"
+        uids = [int(uid) for uid in _imap_uids(imap)]
+        old_validity, _, last = (seen or "").partition(":")
+        same_mailbox = old_validity == validity.decode() and last.isdigit()
+        highest = max(uids, default=0)
+        if same_mailbox:
+            highest = max(highest, int(last))
+        new_count = sum(1 for uid in uids if uid > int(last)) if same_mailbox else 0
+        return new_count, f"{validity.decode()}:{highest}"
 
 
 async def _check_new_mail():
-    accounts = _load_json_list(EMAIL_ACCOUNTS_FILE)
-    changed = False
-    for account in accounts:
+    async def check(account: dict):
         try:
             access_token = await _google_access_token(account["google_account_id"]) if account.get("auth") == "oauth" else ""
-            new_count, latest_uid = await asyncio.to_thread(_imap_count_new, account, account.get("last_seen_uid"), access_token)
+            return await asyncio.to_thread(_imap_count_new, account, account.get("mail_seen"), access_token)
         except Exception:
-            continue  # one broken account shouldn't stop polling the others
+            return 0, None  # one broken account shouldn't stop the others
+
+    accounts = _load_json_list(EMAIL_ACCOUNTS_FILE)
+    results = await asyncio.gather(*(check(a) for a in accounts))
+    markers = {}
+    for account, (new_count, seen) in zip(accounts, results):
         if new_count:
             _notify(f"New email — {account.get('label', account.get('email', ''))}", f"{new_count} new message(s)")
-        if latest_uid and latest_uid != account.get("last_seen_uid"):
-            account["last_seen_uid"] = latest_uid
-            changed = True
-    if changed:
-        _save_json_list(EMAIL_ACCOUNTS_FILE, accounts)
+        if seen and seen != account.get("mail_seen"):
+            markers[account.get("id")] = seen
+    if markers:
+        # Read again: accounts may have been added, changed or removed while
+        # the servers were being asked.
+        accounts = _load_json_list(EMAIL_ACCOUNTS_FILE)
+        _save_json_list(EMAIL_ACCOUNTS_FILE, [
+            {**a, "mail_seen": markers[a["id"]]} if a.get("id") in markers else a for a in accounts])
 
 
 # ── Email: LLM-drafted replies (draft-only — never sent automatically) ───────
@@ -9182,7 +9187,10 @@ async def send_email(req: SendEmailRequest):
                 server.login(user, account["app_password"])
             server.send_message(msg)
         finally:
-            server.quit()
+            try:
+                server.quit()
+            except smtplib.SMTPServerDisconnected:
+                pass  # already gone; the real error, if any, is on its way
 
     try:
         await asyncio.to_thread(_send)
@@ -9356,6 +9364,17 @@ async def list_calendar_events(status: str = ""):
     return {"events": events}
 
 
+def _event_times(event: dict) -> tuple:
+    """(start, end) for a calendar. All-day events use dates, and their end
+    is the day after the last one, which is how every calendar counts."""
+    start = datetime.fromisoformat(event["start"])
+    end = datetime.fromisoformat(event["end"]) if event.get("end") else start
+    if event.get("all_day"):
+        return start.date(), max(start.date(), end.date()) + timedelta(days=1)
+    if bool(start.tzinfo) != bool(end.tzinfo):
+        start, end = start.astimezone(), end.astimezone()
+    return start, max(start, end)
+
 def _push_to_caldav(account: dict, event: dict):
     import caldav
     from icalendar import Calendar as ICal, Event as ICalEvent
@@ -9372,11 +9391,9 @@ def _push_to_caldav(account: dict, event: dict):
     ical.add("version", "2.0")
     vevent = ICalEvent()
     vevent.add("summary", event["title"])
-    start = datetime.fromisoformat(event["start"])
-    vevent.add("dtstart", start.date() if event.get("all_day") else start)
-    if event.get("end"):
-        end = datetime.fromisoformat(event["end"])
-        vevent.add("dtend", end.date() if event.get("all_day") else end)
+    start, end = _event_times(event)
+    vevent.add("dtstart", start)
+    vevent.add("dtend", end)
     if event.get("location"):
         vevent.add("location", event["location"])
     if event.get("notes"):
@@ -9391,16 +9408,13 @@ async def _push_to_google_calendar(account: dict, event: dict, access_token: str
     """Google's own Calendar API — the actual read/write path for a Google
     Sign-In account, since (per the CALENDAR_PROVIDERS note) Google's CalDAV
     endpoint doesn't accept app-password auth at all."""
-    start = datetime.fromisoformat(event["start"])
-    body: dict = {"summary": event["title"]}
+    start, end = _event_times(event)
     if event.get("all_day"):
-        body["start"] = {"date": start.date().isoformat()}
-        end = datetime.fromisoformat(event["end"]) if event.get("end") else start
-        body["end"] = {"date": end.date().isoformat()}
+        times = {"start": {"date": start.isoformat()}, "end": {"date": end.isoformat()}}
     else:
-        body["start"] = {"dateTime": start.isoformat()}
-        end = datetime.fromisoformat(event["end"]) if event.get("end") else start
-        body["end"] = {"dateTime": end.isoformat()}
+        # Google rejects a time without an offset; the user means local time.
+        times = {"start": {"dateTime": start.astimezone().isoformat()}, "end": {"dateTime": end.astimezone().isoformat()}}
+    body: dict = {"summary": event["title"], **times}
     if event.get("location"):
         body["location"] = event["location"]
     if event.get("notes"):
@@ -9446,7 +9460,9 @@ async def act_on_event(event_id: str, action: str):
                 target["pushed_to_caldav"] = True
             except Exception as e:
                 target["caldav_error"] = str(e)
-    _save_json_list(CALENDAR_EVENTS_FILE, events)
+    # Read again: a mail scan may have added events during the upload.
+    _save_json_list(CALENDAR_EVENTS_FILE, [target if e.get("id") == event_id else e
+                                           for e in _load_json_list(CALENDAR_EVENTS_FILE)])
     return {"ok": True, "event": target}
 
 
@@ -9489,18 +9505,13 @@ async def calendar_feed(token: str = ""):
         if event.get("status") != "approved":
             continue
         try:
-            start = datetime.fromisoformat(event["start"])
-        except ValueError:
+            start, end = _event_times(event)
+        except (KeyError, ValueError):
             continue
         vevent = ICalEvent()
         vevent.add("summary", event["title"])
-        vevent.add("dtstart", start.date() if event.get("all_day") else start)
-        if event.get("end"):
-            try:
-                end = datetime.fromisoformat(event["end"])
-                vevent.add("dtend", end.date() if event.get("all_day") else end)
-            except ValueError:
-                pass
+        vevent.add("dtstart", start)
+        vevent.add("dtend", end)
         if event.get("location"):
             vevent.add("location", event["location"])
         if event.get("notes"):
@@ -9663,7 +9674,7 @@ def _import_vendor_skills() -> int:
     def _repo_md(repo: Path):
         if not repo.is_dir():
             return []
-        return [p for p in repo.rglob("*.md") if "/.git/" not in str(p)]
+        return [p for p in repo.rglob("*.md") if ".git" not in p.parts]
 
     def _is_agent_md(p: Path) -> bool:
         return (p.name.endswith(".agent.md") or p.parent.name == "agents") \
@@ -9877,7 +9888,7 @@ async def _model_context_window(model: str) -> int:
         # budget whether or not the underlying model advertises more.
         if _AIRLLM_CTX_WINDOW_CACHE["window"] is None:
             try:
-                async with http_client(timeout=5) as client:
+                async with http_client(timeout=PROBE_TIMEOUT) as client:
                     r = await client.get(f"{AIRLLM}/health")
                     _AIRLLM_CTX_WINDOW_CACHE["window"] = min(int(r.json().get("max_seq_len") or 8192), 16384)
             except Exception:
@@ -9886,7 +9897,7 @@ async def _model_context_window(model: str) -> int:
     if model in _MODEL_CTX_CACHE:
         return _MODEL_CTX_CACHE[model]
     try:
-        async with http_client(timeout=10) as client:
+        async with http_client(timeout=PROBE_TIMEOUT) as client:
             r = await client.post(f"{OLLAMA}/api/show", json={"name": model})
             ctx = (r.json().get("details") or {}).get("context_length") or 16384
     except Exception:
@@ -10055,17 +10066,20 @@ class RoutineCreateRequest(BaseModel):
 async def run_routine_task(model: str, task: str) -> dict:
     conv = [{"role": "user", "content": task}]
     final_text = ""
+    error = "The task ended without an answer."
+    finished = False
     tool_log = []
     async for event in _agent_turns(model, conv):
         if event["type"] == "token":
             final_text += event["content"]
         elif event["type"] == "done":
             final_text = event["content"] or final_text
+            finished = True
         elif event["type"] == "tool_call":
             tool_log.append({"tool": event["name"], "arguments": event.get("arguments")})
         elif event["type"] == "error":
-            return {"success": False, "result": event["content"], "tool_calls": tool_log}
-    return {"success": True, "result": final_text, "tool_calls": tool_log}
+            error = event["content"]  # the agent retries by itself; only the outcome counts
+    return {"success": finished, "result": final_text if finished else error, "tool_calls": tool_log}
 
 
 def _routine_job_id(routine_id: str) -> str:
@@ -10078,6 +10092,12 @@ async def _execute_routine(routine_id: str):
     if not routine:
         return
     outcome = await run_routine_task(routine["model"], routine["task"])
+    # A run can take many minutes. Read again, so that routines edited or
+    # deleted meanwhile are not put back as they were.
+    routines = _load_json_list(ROUTINES_FILE)
+    routine = next((r for r in routines if r.get("id") == routine_id), None)
+    if not routine:
+        return
     history = routine.setdefault("run_history", [])
     history.insert(0, {
         "time": datetime.now().isoformat(),
@@ -10236,17 +10256,19 @@ BACKUP_FILES = ["conversations.json", "skills.json", "code_projects.json", "rout
 BACKUP_ACCOUNT_FILES = ["email_accounts.json", "calendar_accounts.json"]
 
 @app.get("/api/backup/export")
-async def export_backup():
+def export_backup():
     import io
     import zipfile
 
     base = Path(__file__).parent.parent
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        with db.connection() as conn:
+            zf.writestr("conversations.json", json.dumps(db.sessions_list(conn), indent=2, ensure_ascii=False))
         for name in BACKUP_FILES:
             p = base / name
-            if p.exists():
-                zf.writestr(name, p.read_text())
+            if name != "conversations.json" and p.exists():
+                zf.writestr(name, p.read_bytes())
         for name in BACKUP_ACCOUNT_FILES:
             accounts = _load_json_list(_ACCOUNT_FILES[name])
             redacted = [_redact_account(a) for a in accounts]
@@ -10292,16 +10314,24 @@ async def import_backup(request: Request):
             continue  # whitelist only — ignores unknown entries and blocks zip-slip path traversal
         try:
             data = zf.read(name).decode("utf-8")
-            json.loads(data)  # validate before writing anything to disk
+            content = json.loads(data)  # validate before writing anything to disk
         except (UnicodeDecodeError, json.JSONDecodeError):
             continue
-        dst = _ACCOUNT_FILES.get(name, base / name)
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(data)
-        try:
-            os.chmod(dst, 0o600)
-        except OSError:
-            pass
+        if not isinstance(content, dict if name == "config.json" else list):
+            continue
+        if name == "conversations.json":
+            with db.connection() as conn:
+                db.save_conversations(conn, content)
+        elif name == "config.json":
+            write_config({**load_config(), **content})
+        elif name in _ACCOUNT_FILES:
+            # Backups carry no passwords; keep the ones this machine has.
+            current = {a.get("id"): a for a in _load_json_list(_ACCOUNT_FILES[name])}
+            _save_json_list(_ACCOUNT_FILES[name], [
+                {**current.get(a.get("id"), {}), **{k: v for k, v in a.items() if k != "has_password"}}
+                for a in content if isinstance(a, dict)])
+        else:
+            atomic_write(base / name, data, private=True)
         restored.append(name)
 
     if ROUTINES_FILE.name in restored:
@@ -10319,10 +10349,11 @@ class NoCacheStaticFiles(StaticFiles):
     """This app's frontend is a single actively-edited HTML file — browser
     caching here just causes confusing "why isn't my fix showing up" sessions
     where a backend restart doesn't matter because the browser tab is still
-    holding an old cached copy. Always revalidate."""
+    holding an old cached copy. "no-cache" still lets the browser keep a copy,
+    but makes it ask whether that copy is current before every use."""
     async def get_response(self, path, scope):
         response = await super().get_response(path, scope)
-        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Cache-Control"] = "no-cache"
         return response
 
 if FRONTEND_DIR.exists():

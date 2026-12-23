@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ctypes
 import glob
 import json
 import logging
 import os
+import platform
 import shutil
+import sys
 from typing import Any
 
 from inference_backend import ModelCapabilities
@@ -106,6 +109,18 @@ def _rocm_toolkit_present() -> bool:
     return any(glob.glob("/usr/lib*/libamdhip64.so*"))
 
 
+def _system_ram_mb() -> int | None:
+    if sys.platform == "win32":
+        kilobytes = ctypes.c_ulonglong()
+        if ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory(ctypes.byref(kilobytes)):
+            return kilobytes.value // 1024
+        return None
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 1024 // 1024
+    except (ValueError, OSError):
+        return None
+
+
 def detect_hardware() -> HardwareInfo:
     """Detect available hardware: GPU, CPU, system RAM, CUDA/ROCm.
 
@@ -129,23 +144,11 @@ def detect_hardware() -> HardwareInfo:
     rocm_version = None
 
     # --- System RAM ---
-    try:
-        total_kb = os.sysconf("SC_AVAIL_MEMORY") * os.sysconf("SC_PAGE_SIZE") // 1024
-        system_ram_mb = total_kb
-    except (ValueError, AttributeError):
-        try:
-            with open("/proc/meminfo", "r") as f:
-                for line in f:
-                    if line.startswith("MemTotal:"):
-                        total_kb = int(line.split()[1])
-                        system_ram_mb = total_kb // 1024
-                        break
-        except FileNotFoundError:
-            system_ram_mb = None
+    system_ram_mb = _system_ram_mb()
 
     # --- CPU ---
     try:
-        with open("/proc/cpuinfo", "r") as f:
+        with open("/proc/cpuinfo", "r", encoding="utf-8") as f:
             model_name = None
             core_count = 0
             for line in f:
@@ -153,10 +156,11 @@ def detect_hardware() -> HardwareInfo:
                     model_name = line.split(":", 1)[1].strip()
                 if line.startswith("processor"):
                     core_count += 1
-            cpu_model = model_name or "Unknown CPU"
+            # ARM kernels leave the name out.
+            cpu_model = model_name or platform.processor() or platform.machine() or "Unknown CPU"
             cpu_cores = core_count
     except FileNotFoundError:
-        cpu_model = "Unknown CPU"
+        cpu_model = platform.processor() or "Unknown CPU"
         cpu_cores = os.cpu_count() or None
 
     # --- GPU detection ---
@@ -166,7 +170,7 @@ def detect_hardware() -> HardwareInfo:
 
         if torch.cuda.is_available():
             cuda_available = True
-            cuda_version = torch.cuda.version()
+            cuda_version = torch.version.cuda
             gpu_model = torch.cuda.get_device_name(0)
             # A ROCm torch build also exposes devices through torch.cuda, so
             # derive the vendor from the device name instead of assuming NVIDIA.

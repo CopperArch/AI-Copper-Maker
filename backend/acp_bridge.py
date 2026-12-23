@@ -61,7 +61,7 @@ from acp.schema import (
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 log = logging.getLogger("coppermaker-acp-bridge")
 
-BACKEND_URL = os.environ.get("AI_COPPER_MAKER_URL", "http://localhost:8081")
+BACKEND_URL = os.environ.get("AI_COPPER_MAKER_URL", "http://127.0.0.1:8081")
 DEFAULT_MODEL = os.environ.get("ACP_MODEL", "dagbs/qwen2.5-coder-14b-instruct-abliterated")
 
 PromptBlock = (

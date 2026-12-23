@@ -13,7 +13,9 @@ from unittest.mock import patch
 
 import backend_config
 import db
+import http_util
 import main
+import storage
 from fastapi.testclient import TestClient
 
 
@@ -411,6 +413,84 @@ class SafetyTests(TempDbCase):
             out.writestr("conversations.json", archive.read("conversations.json"))
         self.client.post("/api/backup/import", files={"file": ("b.zip", only_chats.getvalue())})
         self.assertEqual(len(self.client.get("/api/conversations").json()[0]["messages"]), 4)
+
+    def test_restoring_a_backup_keeps_saved_passwords(self):
+        import io
+        import zipfile
+        accounts = self.dir / "email_accounts.json"
+        main._save_json_list(accounts, [{"id": "a", "email": "me@example.com", "app_password": "secret"}])
+        with patch.dict(main._ACCOUNT_FILES, {"email_accounts.json": accounts}):
+            backup = self.client.get("/api/backup/export").content
+            self.assertNotIn(b"secret", b"".join(
+                zipfile.ZipFile(io.BytesIO(backup)).read(n) for n in ["email_accounts.json"]))
+            only = io.BytesIO()
+            with zipfile.ZipFile(only, "w") as out:
+                out.writestr("email_accounts.json", zipfile.ZipFile(io.BytesIO(backup)).read("email_accounts.json"))
+            self.client.post("/api/backup/import", files={"file": ("b.zip", only.getvalue())})
+        self.assertEqual(json.loads(accounts.read_text())[0]["app_password"], "secret")
+
+    def test_damaged_settings_are_kept_for_recovery(self):
+        path = self.dir / "list.json"
+        path.write_text('[{"id": 1}, {"id"')
+        with self.assertLogs("storage", "ERROR"):
+            self.assertEqual(storage.read_json(path, []), [])
+        self.assertEqual((self.dir / "list.json.damaged").read_text(), '[{"id": 1}, {"id"')
+
+    def test_agent_cannot_kill_the_app_on_windows(self):
+        for command in ("taskkill /F /IM python.exe", "Stop-Process -Name python", "pkill -f uvicorn",
+                        f"taskkill /PID {os.getpid()} /F"):
+            self.assertTrue(main._would_kill_own_server(command), command)
+        for command in ("taskkill /IM notepad.exe", "python build.py", "echo 8081"):
+            self.assertFalse(main._would_kill_own_server(command), command)
+
+    def test_notification_text_never_reaches_the_script(self):
+        calls = []
+        done = threading.Event()
+
+        def run(args, **kwargs):
+            calls.append((args, kwargs))
+            done.set()
+
+        nasty = "\u2019; Remove-Item x; \u2018"
+        with patch.dict(main.HOST_ENV, {"system": "Windows"}), patch.object(main.subprocess, "run", run):
+            main._notify(nasty, "body")
+            self.assertTrue(done.wait(5))
+        self.assertNotIn("Remove-Item", " ".join(calls[0][0]))
+        self.assertEqual(calls[0][1]["env"]["ACM_TITLE"], nasty)
+
+
+class ProviderTests(unittest.TestCase):
+    def test_gateway_spend_uses_live_prices(self):
+        async def prices():
+            return {"m": {"model": "m", "input_per_mtok": 2.0, "output_per_mtok": 4.0, "is_free": False}}
+
+        reply = json.dumps({"choices": [{"message": {"content": "hi"}}],
+                            "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 500_000}}).encode()
+        with FakeServer([reply]) as server, \
+                patch.dict(main.OPENAI_COMPATIBLE_BASE_URLS, {"nanogpt": server.url}), \
+                patch.dict(main.GATEWAY_LIVE_PRICING_FETCHERS, {"nanogpt": prices}):
+            text, usage = asyncio.run(main._call_openai_compatible_cloud("nanogpt", "m", [], "", "key"))
+        self.assertEqual((text, usage["cost"]), ("hi", 4.0))
+
+    def test_server_addresses(self):
+        for value, expected in {
+            "": "http://127.0.0.1:11434", "0.0.0.0": "http://127.0.0.1:11434",
+            "0.0.0.0:9000": "http://127.0.0.1:9000", "192.168.1.5": "http://192.168.1.5:11434",
+            "http://box:1/": "http://box:1", "https://ai.example.com/ollama": "https://ai.example.com/ollama",
+            "[::1]:5000": "http://[::1]:5000",
+        }.items():
+            with patch.dict(os.environ, {"OLLAMA_HOST": value}):
+                self.assertEqual(http_util.server_url("OLLAMA_HOST", 11434), expected)
+
+
+class CalendarTests(unittest.TestCase):
+    def test_all_day_events_end_the_day_after(self):
+        start, end = main._event_times({"start": "2026-05-01", "end": "2026-05-02", "all_day": True})
+        self.assertEqual((str(start), str(end)), ("2026-05-01", "2026-05-03"))
+
+    def test_an_event_never_ends_before_it_starts(self):
+        start, end = main._event_times({"start": "2026-05-01T10:00", "end": "2026-05-01T09:00"})
+        self.assertEqual(start, end)
 
 
 if __name__ == "__main__":

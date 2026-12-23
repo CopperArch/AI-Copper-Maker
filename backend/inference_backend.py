@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import abc
+import json
 import logging
 from typing import Any
+
+from http_util import http_client, iter_lines, normalize_usage, raise_for_stream
 
 logger = logging.getLogger(__name__)
 
@@ -252,3 +255,37 @@ def get_registry() -> BackendRegistry:
     function rather than accessing the registry directly.
     """
     return _global_registry
+
+
+async def openai_chat(base_url: str, model: str, messages: list, temperature: float = 0.2) -> str:
+    """One complete answer from an OpenAI-compatible server."""
+    async with http_client(timeout=120) as client:
+        r = await client.post(f"{base_url}/v1/chat/completions", json={
+            "model": model, "messages": messages, "stream": False, "temperature": temperature})
+        r.raise_for_status()
+        choices = r.json().get("choices") or [{}]
+        return (choices[0].get("message") or {}).get("content") or ""
+
+
+async def openai_chat_stream(base_url: str, model: str, messages: list, temperature: float = 0.2):
+    """The same as a stream of the agent loop's events: any number of
+    {"type": "token", "content": ...}, then {"type": "usage", "usage": {...}}."""
+    usage: dict = {}
+    async with http_client(timeout=120) as client:
+        async with client.stream("POST", f"{base_url}/v1/chat/completions", json={
+                "model": model, "messages": messages, "stream": True, "temperature": temperature,
+                "stream_options": {"include_usage": True}}) as r:
+            await raise_for_stream(r)
+            async for line in iter_lines(r):
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    data = json.loads(line[len("data:"):])
+                except ValueError:  # "[DONE]" and keep-alives
+                    continue
+                for choice in data.get("choices") or []:
+                    if content := (choice.get("delta") or {}).get("content"):
+                        yield {"type": "token", "content": content}
+                if data.get("usage"):
+                    usage = normalize_usage(data["usage"])
+    yield {"type": "usage", "usage": usage}

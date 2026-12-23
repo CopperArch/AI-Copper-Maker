@@ -1,6 +1,8 @@
 """Shared HTTP plumbing for talking to model servers and web APIs."""
 import json
+import os
 from functools import lru_cache
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -49,3 +51,45 @@ async def raise_for_stream(response):
     if status >= 400:
         body = (await response.aread()).decode("utf-8", errors="replace")
         raise RuntimeError(f"Model server error (HTTP {status}): {error_text(body) or 'no details'}")
+
+
+# For asking whether a model server is running. One that is accepts at once,
+# but Windows spends two seconds on finding out that nothing is listening.
+PROBE_TIMEOUT = httpx.Timeout(5, connect=0.5)
+
+
+def server_url(env_name: str, default_port: int) -> str:
+    """A local model server's address. The variable may hold what Ollama
+    itself accepts, such as "0.0.0.0" or "127.0.0.1:11434", so fill in the
+    missing parts and turn a listen-everywhere address into a usable one."""
+    value = os.environ.get(env_name, "").strip().rstrip("/")
+    if not value:
+        # Not "localhost": Windows tries IPv6 first and waits two seconds for
+        # it to fail whenever the server is off.
+        return f"http://127.0.0.1:{default_port}"
+    bare = "://" not in value
+    parts = urlsplit(f"http://{value}" if bare else value)
+    host = parts.hostname or "127.0.0.1"
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    port = parts.port or (default_port if bare else None)
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}{f':{port}' if port else ''}{parts.path}"
+
+
+def normalize_usage(raw: dict) -> dict:
+    """Normalize a provider's token-usage dict onto Ollama's
+    prompt_eval_count/eval_count keys, whichever shape it arrived in:
+    Ollama-native (already prompt_eval_count/eval_count), OpenAI-compatible
+    (prompt_tokens/completion_tokens, used by LM Studio/llama.cpp/OpenAI),
+    or Anthropic-style (input_tokens/output_tokens). Auto-compaction and the
+    token-usage UI both key off prompt_eval_count/eval_count, so every
+    provider path needs to land there regardless of what it's called
+    upstream — previously each streaming branch computed this inline, with
+    its own copy of the same two-key mapping."""
+    if not raw:
+        return {}
+    prompt = raw.get("prompt_eval_count", raw.get("prompt_tokens", raw.get("input_tokens", 0)))
+    completion = raw.get("eval_count", raw.get("completion_tokens", raw.get("output_tokens", 0)))
+    return {**raw, "prompt_eval_count": prompt, "eval_count": completion}

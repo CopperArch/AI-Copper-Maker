@@ -65,7 +65,7 @@ class AgentCoreTests(unittest.TestCase):
             with patch.object(main, "BASE_PROJECTS", home), patch.object(
                 main, "_wide_scan_roots", return_value=[Path(home), Path(mounted)]
             ):
-                result = asyncio.run(main.search_files(request))
+                result = main.search_files(request)
             self.assertTrue(result["results"])
             self.assertEqual(result["results"][0]["path"], str(target))
 
@@ -77,7 +77,7 @@ class AgentCoreTests(unittest.TestCase):
         )
 
     def test_provider_usage_is_normalized_for_compaction(self):
-        usage = main._normalize_provider_usage({"prompt_tokens": 12, "completion_tokens": 4})
+        usage = main.normalize_usage({"prompt_tokens": 12, "completion_tokens": 4})
         self.assertEqual(usage["prompt_eval_count"], 12)
         self.assertEqual(usage["eval_count"], 4)
 

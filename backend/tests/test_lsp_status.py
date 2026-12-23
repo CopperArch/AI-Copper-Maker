@@ -39,7 +39,7 @@ class _FakeStdin:
 
 
 class _FakeProc:
-    """Stdout is the proc itself: readline()/read() serve from `stream` via a
+    """Stdout is the proc itself: readline()/readexactly() serve from `stream` via a
     byte pointer (no BytesIO — it has no .find())."""
 
     def __init__(self, stream, rc=0, hang=False):
@@ -64,7 +64,7 @@ class _FakeProc:
         self._pos = i + 1
         return chunk
 
-    async def read(self, n):
+    async def readexactly(self, n):
         chunk = self._data[self._pos:self._pos + n]
         self._pos += len(chunk)
         return chunk
