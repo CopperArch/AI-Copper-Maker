@@ -1,4 +1,4 @@
-# AI Copper Maker REV 1.5.1
+# AI Copper Maker REV 1.4.1
 
 <p align="center"><img src="frontend/assets/logo.png" alt="AI Copper Maker" width="640"></p>
 
@@ -12,7 +12,7 @@ Free software under the [GNU General Public License 3.0](LICENSE): use it, chang
 
 ---
 
-## REV 1.5.1 (v1.5.1) — What's New
+## REV 1.4.1 (v1.4.1) — What's New
 
 ### Free models without a key to copy
 - **Sign in with OpenRouter** — press the button under the model picker, sign in once, and use any model of your account. You can also paste a key there.
