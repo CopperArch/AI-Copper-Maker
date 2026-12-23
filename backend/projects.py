@@ -259,7 +259,10 @@ def _parse_file_blocks(content: str) -> list[tuple[str, str]]:
         r'===\s*FILE:\s*(.+?)\s*===\n(.*?)===\s*END FILE\s*===',
         re.DOTALL
     )
-    matches = file_pattern.findall(content)
+    # Models like to put a ``` fence around the file inside the markers too.
+    # In a script it even parses, as a template string that does nothing.
+    matches = [(name, re.sub(r"\A\s*(`{3,})[\w+.-]*[ \t]*\n((?:(?!^\1).)*)^\1\s*\Z", r"\2", text, flags=re.DOTALL | re.MULTILINE))
+               for name, text in file_pattern.findall(content)]
 
     if not matches:
         # Some local models wrap the primary === FILE: === convention in

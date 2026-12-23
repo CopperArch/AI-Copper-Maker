@@ -124,6 +124,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          trap { "::error title=Line $($_.InvocationInfo.ScriptLineNumber)::$_ $((Get-Content app.log, app.err -Tail 12 -ErrorAction SilentlyContinue) -join '%0A')"; exit 1 }
           # The model download is not part of this test, so a stand-in answers for Ollama.
           New-Item -ItemType Directory stub | Out-Null
           Set-Content stub\ollama.cmd "@echo stand-in %*"
@@ -132,9 +133,9 @@ jobs:
           $start = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\AI Copper Maker"
           Start-Process .\AI-Copper-Maker-Setup.exe /S -Wait
           foreach ($f in "$app\backend\main.py", "$start\AI Copper Maker.lnk") { if (-not (Test-Path $f)) { throw "missing $f" } }
-          "6", "n", "n" | powershell -NoProfile -ExecutionPolicy Bypass -File "$app\install-windows.ps1"
+          "6", "n", "n" | powershell -NoProfile -ExecutionPolicy Bypass -File "$app\install-windows.ps1" | Tee-Object app.log
           if ($LASTEXITCODE) { throw "install-windows.ps1 failed" }
-          $launch = Start-Process powershell "-NoProfile -ExecutionPolicy Bypass -File `"$app\launch-windows.ps1`" -NoBrowser" -PassThru
+          $launch = Start-Process powershell "-NoProfile -ExecutionPolicy Bypass -File `"$app\launch-windows.ps1`" -NoBrowser" -PassThru -RedirectStandardOutput app.log -RedirectStandardError app.err
           foreach ($i in 1..60) { try { $page = Invoke-WebRequest http://127.0.0.1:8081/ -UseBasicParsing; break } catch { Start-Sleep 1 } }
           if ($page.StatusCode -ne 200) { throw "the app does not answer" }
           taskkill /T /F /PID $launch.Id

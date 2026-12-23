@@ -669,6 +669,13 @@ require('left-pad');
         self.assertEqual(set(result["files"]), {"package.json", "main.js", "index.html", "game.js", "sound.js"})
         self.assertEqual(project_check.read_files(result["content"])[0], result["files"])
 
+    def test_code_fences_around_a_file_are_not_part_of_it(self):
+        for text, expected in {"```js\nlet a = 1;\n```\n": "let a = 1;\n", "# Read\n```sh\nnpm start\n```\n": "# Read\n```sh\nnpm start\n```\n",
+                               "```\n```\n": "\n", "```sh\na\n```\nor\n```sh\nb\n```\n": "```sh\na\n```\nor\n```sh\nb\n```\n"}.items():
+            with self.subTest(text):
+                files, _ = project_check.read_files(f"=== FILE: a.js ===\n{text}=== END FILE ===")
+                self.assertEqual(files["a.js"], expected)
+
     def test_a_good_project_is_left_alone(self):
         content = "=== FILE: a.json ===\n{}\n=== END FILE ==="
         result, asked = self.repair(content, [])
