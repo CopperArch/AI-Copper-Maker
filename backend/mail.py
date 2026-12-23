@@ -7,6 +7,7 @@ import json
 import os
 import re
 import smtplib
+import ssl
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -375,11 +376,23 @@ async def email_providers():
 async def list_email_accounts():
     return {"accounts": [core._redact_account(a) for a in core._load_json_list(core.EMAIL_ACCOUNTS_FILE)]}
 
+def _tls(host: str) -> ssl.SSLContext:
+    """imaplib and smtplib accept any certificate unless they are given a context,
+    which would hand the password to whoever answers in the server's place."""
+    context = ssl.create_default_context()
+    if host.lower() in ("localhost", "127.0.0.1", "::1"):  # e.g. Proton Bridge, which signs its own
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+def _open_imap(host: str, port: int) -> imaplib.IMAP4_SSL:
+    return imaplib.IMAP4_SSL(host, port, ssl_context=_tls(host), timeout=30)
+
 def _test_imap_login(host: str, port: int, username: str, password: str) -> None:
     """Raises with the real IMAP error on failure. Runs in a worker thread —
     imaplib is blocking — so the add-account request doesn't stall the event
     loop while it connects."""
-    with imaplib.IMAP4_SSL(host, port, timeout=30) as imap:
+    with _open_imap(host, port) as imap:
         imap.login(username, password)
 
 @router.post("/api/email/accounts")
@@ -543,7 +556,7 @@ def _imap_login(imap: imaplib.IMAP4_SSL, account: dict, access_token: str = ""):
 
 def _imap_fetch(account: dict, folder: str, limit: int, access_token: str = "") -> list:
     messages = []
-    with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
+    with _open_imap(account["imap_host"], account.get("imap_port", 993)) as imap:
         _imap_login(imap, account, access_token)
         _imap_select(imap, folder, readonly=True)
         uids = _imap_uids(imap)[-limit:] if limit > 0 else []
@@ -618,7 +631,7 @@ def _decode_imap_utf7(name: str) -> str:
         return name
 
 def _imap_list_folders(account: dict, access_token: str = "") -> list:
-    with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
+    with _open_imap(account["imap_host"], account.get("imap_port", 993)) as imap:
         _imap_login(imap, account, access_token)
         status, data = imap.list()
         if status != "OK" or not data:
@@ -667,7 +680,7 @@ async def get_email_folders(account_id: str):
 
 
 def _imap_delete(account: dict, folder: str, uid: str, access_token: str = ""):
-    with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
+    with _open_imap(account["imap_host"], account.get("imap_port", 993)) as imap:
         _imap_login(imap, account, access_token)
         _imap_select(imap, folder)
         _imap_remove(imap, uid)
@@ -684,7 +697,7 @@ async def delete_email_message(account_id: str, uid: str, folder: str = "INBOX")
 
 
 def _imap_mark_read(account: dict, folder: str, uid: str, access_token: str = ""):
-    with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
+    with _open_imap(account["imap_host"], account.get("imap_port", 993)) as imap:
         _imap_login(imap, account, access_token)
         _imap_select(imap, folder)
         imap.uid("STORE", uid, "+FLAGS", "(\\Seen)")
@@ -718,7 +731,7 @@ def _imap_archive(account: dict, folder: str, uid: str, access_token: str = "") 
     if not target:
         raise ValueError("No Archive folder found on this account — create one (Gmail accounts use [Gmail]/All Mail automatically and don't need one).")
 
-    with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
+    with _open_imap(account["imap_host"], account.get("imap_port", 993)) as imap:
         _imap_login(imap, account, access_token)
         _imap_select(imap, folder)
         # IMAP MOVE (RFC 6851) is one round trip and supported by every
@@ -750,7 +763,7 @@ def _imap_empty_folder(account: dict, folder: str, access_token: str = "") -> in
     Spam/Junk" action real mail clients offer for exactly those folders.
     Returns how many were removed. `folder` takes a query param, not a path
     segment, since real folder names contain "/" (e.g. "[Gmail]/Bin")."""
-    with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
+    with _open_imap(account["imap_host"], account.get("imap_port", 993)) as imap:
         _imap_login(imap, account, access_token)
         _imap_select(imap, folder)
         uids = [uid.decode() for uid in _imap_uids(imap)]
@@ -773,7 +786,7 @@ def _imap_count_new(account: dict, seen: str | None, access_token: str = "") -> 
     """How many messages arrived since `seen`, and the new marker to pass
     next time. The marker is "<uidvalidity>:<highest uid>"; when the server
     renumbers a mailbox the first part changes and counting starts afresh."""
-    with imaplib.IMAP4_SSL(account["imap_host"], account.get("imap_port", 993), timeout=30) as imap:
+    with _open_imap(account["imap_host"], account.get("imap_port", 993)) as imap:
         _imap_login(imap, account, access_token)
         _imap_select(imap, "INBOX", readonly=True)
         validity = (imap.response("UIDVALIDITY")[1] or [b"0"])[0] or b"0"
@@ -890,10 +903,10 @@ async def send_email(req: SendEmailRequest):
         msg.set_content(req.body)
 
         if account.get("smtp_ssl"):
-            server = smtplib.SMTP_SSL(account["smtp_host"], account.get("smtp_port", 465), timeout=30)
+            server = smtplib.SMTP_SSL(account["smtp_host"], account.get("smtp_port", 465), timeout=30, context=_tls(account["smtp_host"]))
         else:
             server = smtplib.SMTP(account["smtp_host"], account.get("smtp_port", 587), timeout=30)
-            server.starttls()
+            server.starttls(context=_tls(account["smtp_host"]))
         try:
             user = account.get("username") or account["email"]
             if account.get("auth") == "oauth":

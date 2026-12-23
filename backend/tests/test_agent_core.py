@@ -66,6 +66,8 @@ class AgentCoreTests(unittest.TestCase):
 
     def test_search_accepts_mounted_drive_absolute_paths(self):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as mounted:
+            # GitHub's Windows machines name the temp folder in its short form (RUNNER~1).
+            mounted = str(Path(mounted).resolve())
             target = Path(mounted) / "notes.txt"
             target.write_text("mounted content")
             request = files_api.FileSearchRequest(pattern="*", path=mounted)

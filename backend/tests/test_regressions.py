@@ -29,6 +29,7 @@ import model_library
 import ollama_model
 import routines
 import skills
+import ssl
 import subprocess
 import storage
 from fastapi.testclient import TestClient
@@ -284,6 +285,22 @@ class FileToolTests(unittest.TestCase):
 
         with patch.object(files_api, "_safe_rglob", slow_walk):
             self.assertLess(asyncio.run(scenario()), 0.4)
+
+
+class MailSecurityTests(unittest.TestCase):
+    def test_only_this_computer_may_use_its_own_certificate(self):
+        self.assertEqual(mail._tls("imap.example.com").verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(mail._tls("imap.example.com").check_hostname)
+        self.assertEqual(mail._tls("127.0.0.1").verify_mode, ssl.CERT_NONE)
+
+    def test_the_password_is_only_sent_over_a_checked_connection(self):
+        account = {"smtp_host": "smtp.example.com", "imap_host": "imap.example.com", "email": "e", "app_password": "p"}
+        with patch("smtplib.SMTP") as smtp, patch("imaplib.IMAP4_SSL") as imap, patch.object(mail, "_get_email_account", lambda _: account):
+            asyncio.run(mail.send_email(mail.SendEmailRequest(account_id="1", to="t@example.com", subject="s", body="b")))
+            imap.return_value.__enter__.return_value.list.return_value = ("OK", [])
+            mail._imap_list_folders(account)
+        for context in (smtp.return_value.starttls.call_args.kwargs["context"], imap.call_args.kwargs["ssl_context"]):
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
 
 class MailTests(unittest.TestCase):

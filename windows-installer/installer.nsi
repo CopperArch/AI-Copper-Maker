@@ -13,7 +13,7 @@
 ;                                                 ever end up in the package)
 ;   /DAPP_VERSION="1.1.0"
 ;
-; Not tested yet: running the finished .exe. CI only builds it.
+; CI builds the .exe, then installs and uninstalls it on Windows.
 
 !ifndef STAGE_DIR
   !error "STAGE_DIR must be defined, e.g. makensis /DSTAGE_DIR=path /DAPP_VERSION=1.1.0 installer.nsi"
@@ -87,7 +87,7 @@ SectionEnd
 Section "Uninstall"
   MessageBox MB_YESNO|MB_ICONQUESTION \
     "This will delete the AI Copper Maker program folder, which also holds your saved conversations, email/calendar accounts, skills, and settings (they live alongside the code, the same way the Linux/macOS install works).$\n$\nMake sure AI Copper Maker isn't currently running (close its console window / the browser tab won't stop the backend), then continue to delete everything?" \
-    IDYES +2
+    /SD IDYES IDYES +2
   Abort
 
   RMDir /r "$INSTDIR"
