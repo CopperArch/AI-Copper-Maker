@@ -467,6 +467,57 @@ class SignInTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         asyncio.run(cloud._test_cloud_key("opencodezen", "k"))
 
+    def busy(self, busy_models, body="busy", status=429):
+        asked = []
+
+        def openrouter(request):
+            asked.append(json.loads(request.content)["model"])
+            if asked[-1] in busy_models:
+                return httpx.Response(status, json={"error": {"message": body, "code": status}})
+            return httpx.Response(200, json={"model": asked[-1], "choices": [{"message": {"content": "hi"}}], "usage": {}})
+        free = {m: {"is_free": True} for m in ("a:free", "~a:free", "google/lyria-3", "b:free", "openrouter/free", "c:free")} | {"paid": {"is_free": False}}
+
+        async def ask(model):
+            with patch.object(cloud, "http_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(openrouter))), \
+                    patch.dict(cloud.GATEWAY_LIVE_PRICING_FETCHERS, {"openrouter": AsyncMock(return_value=free)}), \
+                    patch.object(cloud.asyncio, "sleep", AsyncMock()):
+                return (await cloud._call_openai_compatible_cloud("openrouter", model, [{"role": "user", "content": "x"}], "", "k"))[0]
+        return ask, asked
+
+    def test_other_free_models_step_in_for_a_busy_one(self):
+        ask, asked = self.busy({"a:free", "openrouter/free", "b:free"})
+        self.assertIn("**c:free** answered instead", asyncio.run(ask("a:free")))
+        self.assertEqual(asked, ["a:free", "a:free", "openrouter/free", "b:free", "c:free"])
+        for status in (200, 404, 503):
+            ask, asked = self.busy({"a:free"}, status=status)
+            self.assertIn("answered instead", asyncio.run(ask("a:free")))
+
+    def test_a_used_up_allowance_and_paid_models_are_not_passed_on(self):
+        ask, asked = self.busy({"a:free"}, "Rate limit exceeded: free-models-per-day")
+        self.assertRegex(asyncio.run(ask("a:free")), r"couldn't complete this request .*midnight UTC")
+        self.assertEqual(set(asked), {"a:free"})
+        ask, asked = self.busy({"paid"})
+        self.assertIn("busy", asyncio.run(ask("paid")))
+        self.assertEqual(set(asked), {"paid"})
+
+    def test_claude_is_asked_again_when_busy_and_errors_are_readable(self):
+        def ask(statuses, message):
+            left = list(statuses)
+
+            def anthropic(request):
+                if request.url.path != "/v1/messages":
+                    return httpx.Response(404)
+                status = left.pop(0)
+                if status == 200:
+                    return httpx.Response(200, text='data: {"type": "content_block_delta", "delta": {"text": "hi"}}\n\n')
+                return httpx.Response(status, json={"type": "error", "error": {"type": "x", "message": message}})
+            with patch.object(cloud, "http_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(anthropic))), \
+                    patch.object(cloud.asyncio, "sleep", AsyncMock()):
+                return asyncio.run(cloud._call_anthropic("claude-x", [{"role": "user", "content": "x"}], "", "k"))[0], left
+        self.assertEqual(ask([529, 429, 200], "Overloaded"), ("hi", []))
+        self.assertEqual(ask([400, 200], "Your credit balance is too low"),
+                         ("Claude (Anthropic) couldn't complete this request (HTTP 400): Your credit balance is too low", [200]))
+
     def test_openrouter_sign_in_saves_a_key_of_the_users_account(self):
         exchanges = []
 

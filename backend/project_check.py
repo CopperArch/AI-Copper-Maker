@@ -276,7 +276,7 @@ async def repair_project(req: RepairRequest):
         files, unfinished = read_files(req.content)
         fixed = set(tidy(files))
         errors, asked, failure = list(req.errors), 0, []
-        rules = f"\nHow the original is played:\n{req.game_rules}\n" if req.game_rules else ""
+        rules = f"\nAbout the genre:\n{req.game_rules}\n" if req.game_rules else ""
 
         async def check():
             return await asyncio.to_thread(find_problems, files, unfinished, req.platform) if files else []

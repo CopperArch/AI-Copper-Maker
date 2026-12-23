@@ -741,7 +741,7 @@ async def list_free_models():
             if all(float((m.get("pricing") or {}).get(part) or 0) == 0 for part in ("prompt", "completion", "request"))
             and (m.get("pricing") or {}).get("prompt") is not None
             and "text" in ((m.get("architecture") or {}).get("output_modalities") or ["text"])
-            and not m["id"].startswith("~")  # a second name for a model that is listed anyway
+            and not cloud._NO_CHAT.search(m["id"]) and not m["id"].startswith("~")  # a second name for a model that is listed anyway
         ]
         # the one that picks a free model by itself first, then those that can use tools
         found.sort(key=lambda m: (m["name"] != "openrouter/openrouter/free", not m["tools"]))

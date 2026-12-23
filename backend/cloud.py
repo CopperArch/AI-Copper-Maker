@@ -1,5 +1,6 @@
 """Cloud model providers: their models, prices, spending and calls, and the shared way to ask any model for text."""
 import asyncio
+import contextlib
 import json
 import re
 import time
@@ -682,9 +683,17 @@ async def _call_anthropic(model: str, messages: list, system: str, api_key: str)
         body = {"model": model, "max_tokens": await _anthropic_max_tokens(client, model, headers),
                 "system": system_blocks, "messages": cloud_msgs, "stream": True}
         # Streamed, because a long answer would outlast an idle connection.
-        async with client.stream("POST", f"{ANTHROPIC_URL}/v1/messages", headers=headers, json=body) as r:
+        for wait in (3, 10, None):
+            request = client.build_request("POST", f"{ANTHROPIC_URL}/v1/messages", headers=headers, json=body)
+            r = await client.send(request, stream=True)
+            if r.status_code not in (429, 500, 503, 529) or wait is None:
+                break
+            await r.aclose()
+            await asyncio.sleep(wait)
+        async with contextlib.aclosing(r):
             if r.status_code != 200:
-                return f"Anthropic API error ({r.status_code}): {(await r.aread()).decode(errors='replace')[:500]}", {}
+                reason = _reason((await r.aread()).decode(errors="replace"))
+                return f"Claude (Anthropic) couldn't complete this request (HTTP {r.status_code}): {reason}", {}
             async for line in iter_lines(r):
                 if not line.startswith("data:"):
                     continue
@@ -963,25 +972,30 @@ async def _call_openai_compatible_cloud(provider: str, model: str, messages: lis
                 await asyncio.sleep(2 * (attempt + 1))
         return r  # unreachable, satisfies static analysis
 
+    def _worked(r) -> bool:
+        # OpenRouter also reports a failing model inside an answer that says 200
+        return r.status_code == 200 and '"choices"' in r.text
+
     r = await _post(model)
     fallback_note = ""
     served_model = model
-    if r.status_code == 429:
-        # Still rate-limited after retrying. If the model that failed is
-        # itself free, a different free model on the same gateway costs
-        # nothing extra to try — swap to one instead of surfacing the
-        # failure, so a capacity blip on one shared free pool doesn't just
-        # dead-end the request.
+    # The account's own allowance covers all free models: another one would not help.
+    allowance_used = "free-models-per-" in r.text
+    if not _worked(r) and not allowance_used and (r.status_code in (200, 404, 408, 429) or r.status_code >= 500):
+        # Another free model on the same gateway costs nothing extra, so one
+        # overloaded model need not end the request.
         free_models = await _free_models_for_provider(provider)
-        candidates = [m for m in free_models if m != model]
-        if model in free_models and candidates:
-            fallback_model = candidates[0]
-            r2 = await _post(fallback_model)
-            if r2.status_code == 200:
-                r = r2
-                served_model = fallback_model
-                fallback_note = f"_(**{model}** was rate-limited upstream — answered by **{fallback_model}** instead.)_\n\n"
-    if r.status_code == 200:
+        if model in free_models:
+            for other in _stand_ins(model, free_models)[:MOST_STAND_INS]:
+                r2 = await _post(other, max_attempts=1)
+                if _worked(r2):
+                    r, served_model = r2, other
+                    fallback_note = f"_(**{model}** is busy, so **{r2.json().get('model') or other}** answered instead.)_\n\n"
+                    break
+                if "free-models-per-" in r2.text:
+                    r, allowance_used = r2, True
+                    break
+    if _worked(r):
         data = r.json()
         u = data.get("usage", {}) or {}
         usage = _usage_with_cost(
@@ -994,16 +1008,34 @@ async def _call_openai_compatible_cloud(provider: str, model: str, messages: lis
         if isinstance(u.get("cost"), (int, float)):
             usage["cost"] = round(u["cost"], 6)  # the gateway's own figure
         return fallback_note + (data["choices"][0]["message"]["content"] or ""), usage
-    # Surface the provider's actual error message instead of dumping its raw
-    # JSON body into the chat as if it were a reply.
-    last_status, last_body = r.status_code, r.text
-    reason = last_body[:500]
+    reason = _reason(r.text)
+    if allowance_used:
+        reason = ("You have used up your free messages for now. " + ("They start again at midnight UTC. " if "per-day" in reason else "Wait a minute. ")
+                  + "Until then, choose a model on this computer or a paid one.")
+    elif r.status_code == 429 and model in await _free_models_for_provider(provider):
+        reason = "This free model and the others that were tried are busy. Try again in a minute, or choose another model."
+    return f"{label} couldn't complete this request (HTTP {r.status_code}): {reason}", {}
+
+
+MOST_STAND_INS = 5
+# Free models that make music, or only ever pick a tool.
+_NO_CHAT = re.compile(r"/lyria|/toolcall")
+
+
+def _stand_ins(model: str, free_models: list[str]) -> list[str]:
+    """Other free models to ask when this one is busy, OpenRouter's own choice
+    of whichever is free first. Its list also holds second names ("~")."""
+    usable = [m for m in free_models if m != model and not m.startswith("~") and not _NO_CHAT.search(m)]
+    return sorted(usable, key=lambda m: m != "openrouter/free")
+
+
+def _reason(body: str) -> str:
+    """The provider's own words, out of the JSON they come in."""
     try:
-        err = json.loads(last_body).get("error", {})
-        reason = (err.get("metadata") or {}).get("raw") or err.get("message") or reason
-    except Exception:
-        pass
-    return f"{label} couldn't complete this request (HTTP {last_status}): {reason}", {}
+        err = json.loads(body)["error"]
+        return (err.get("metadata") or {}).get("raw") or err.get("message") or body[:500]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return body[:500]
 
 
 async def _call_cloud_model(model_ref: str, messages: list, system: str, slim_history: bool = False) -> tuple[str, dict]:

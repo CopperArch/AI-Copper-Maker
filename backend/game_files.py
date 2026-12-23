@@ -1,8 +1,8 @@
-"""Reading a game that is on this computer, so that it can be recreated.
+"""Learning from a game that is on this computer, to make a new one of its kind.
 
 Recognises what the game was made with and has the open-source tool for that
-engine turn it back into readable code and levels. A model then writes down how
-the game works, and Generate Code builds from that. The tools are fetched into
+engine turn it back into readable code and levels. A model then writes design
+notes, and Generate Code builds an original game with them. The tools are fetched into
 vendor/game-tools the first time a game needs them.
 """
 import asyncio
@@ -670,20 +670,20 @@ _STUDY = """This is part {number} of {count} of the code and data of the game "{
 
 {part}
 
-Write down everything in it that somebody needs to build a game that plays exactly the same, without seeing this code:
-- Rules, scoring, lives, win and lose conditions, the order of levels and events.
-- Every moving thing: its size, speed, acceleration, health, damage, timing and behaviour, with the exact numbers and formulas.
-- Controls, camera, screen size, frame rate and the units the numbers are in.
-- Level layouts and tables of data, in full.
-- What each thing looks and sounds like, in words.
-Keep every number exactly as it is in the code. Leave out menus' plumbing, saving, networking and engine code. Describe, do not copy code.
+Write notes for a designer who will make a different game of the same kind:
+- The kind of rules, scoring, lives, win and lose conditions, and how difficulty grows.
+- How movement, enemies, weapons, physics and the camera are made to feel right, with typical speeds and timings.
+- Controls, screen size and frame rate.
+- How levels are structured and what makes them interesting, in general terms.
+Leave out names, characters, story, dialogue, the look, the music and the layout of any particular level: the new game gets its own.
+Leave out menus' plumbing, saving, networking and engine code. Describe, do not copy code.
 If there is nothing about how the game plays in this part, answer only: nothing"""
 
 _JOIN = """These are notes about the game "{name}", made from its own code, part by part.
 
 {part}
 
-Join them into one design from which the game can be built so that it plays exactly the same. Say everything once, sort it by subject, keep every number, formula, table and level layout, and leave out what has nothing to do with playing. Write at most {room} characters."""
+Join them into one set of design notes for a different game of the same kind. Say everything once, sort it by subject, keep typical speeds and timings, and leave out names, characters, story and the layout of particular levels. Write at most {room} characters."""
 
 
 async def _room(model: str) -> int:
