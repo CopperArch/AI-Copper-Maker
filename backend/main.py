@@ -21,6 +21,7 @@ import games
 import image_api
 import lsp
 import mail
+import mailspring
 import model_library
 import ollama_model
 import project_check
@@ -114,7 +115,7 @@ app.add_middleware(LocalOnlyMiddleware)
 for module in (
     code_runner, project_check, project_run, system_api, search_api, image_api, files_api,
     model_library, agent, lsp, apk, projects, chats,
-    settings_api, mail, calendars, skills, routines, backup, rea, games, game_files,
+    settings_api, mail, mailspring, calendars, skills, routines, backup, rea, games, game_files,
 ):
     app.include_router(module.router)
 

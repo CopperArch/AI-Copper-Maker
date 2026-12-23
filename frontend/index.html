@@ -608,18 +608,28 @@
 
           <div id="email-setup" style="display:none;padding:12px;margin:12px;border:1px solid var(--border);border-radius:8px;flex-direction:column;gap:8px;flex-shrink:0">
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border)">
+              <button class="btn btn-accent btn-sm" onclick="setUpMailspring()">📧 Set up mail</button>
+              <span style="font-size:11px;color:var(--muted)">Sign in to Google, Outlook, Yahoo and others in Mailspring. Add or remove those accounts there.</span>
+              <span class="mailspring-status" style="font-size:12px;flex-basis:100%"></span>
+            </div>
+            <details><summary style="cursor:pointer;font-size:12px;color:var(--muted)">Without Mailspring</summary>
+            <div style="display:flex;flex-direction:column;gap:8px;padding-top:8px">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border)">
               <button class="btn btn-accent btn-sm" onclick="startGoogleSignIn()">🔵 Sign in with Google</button>
               <span style="font-size:11px;color:var(--muted)">Covers both Gmail and Google Calendar in one step — you'll confirm what to import before anything's added.</span>
               <button class="btn btn-secondary btn-sm" style="margin-left:auto" onclick="toggleGoogleOAuthSetup()">⚙ Google setup</button>
             </div>
             <div id="google-oauth-setup" style="display:none;gap:8px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border)">
               <div style="font-size:11px;color:var(--muted);flex-basis:100%">
-                One-time setup, done once by you in Google's own developer console (needs your Google login — I can't do this part):
-                create a project at <a href="https://console.cloud.google.com" target="_blank" rel="noopener" style="color:var(--accent2)">console.cloud.google.com</a>,
-                enable the Gmail API and Google Calendar API, configure the OAuth consent screen (External, add yourself as a test user),
-                then create an OAuth Client ID (type "Web application") with authorized redirect URI
-                <code id="google-redirect-uri-hint" style="font-size:10px;background:rgba(255,255,255,.05);padding:1px 4px;border-radius:3px"></code>
-                — paste the resulting Client ID and Secret below.
+                Google asks every mail app to be registered once. It is free and takes about five minutes. After that you only press "Sign in with Google".
+                <ol style="margin:6px 0 6px 18px;line-height:1.7">
+                  <li><a href="https://console.cloud.google.com/flows/enableapi?apiid=gmail.googleapis.com,calendar-json.googleapis.com" target="_blank" rel="noopener" style="color:var(--accent2)">Create a project and switch on Gmail and Calendar</a>.</li>
+                  <li><a href="https://console.cloud.google.com/auth/overview" target="_blank" rel="noopener" style="color:var(--accent2)">Press "Get started"</a>: any app name, your own email address, and "External".</li>
+                  <li><a href="https://console.cloud.google.com/auth/audience" target="_blank" rel="noopener" style="color:var(--accent2)">Press "Publish app"</a>. Without this Google signs you out every 7 days.</li>
+                  <li><a href="https://console.cloud.google.com/auth/clients/create" target="_blank" rel="noopener" style="color:var(--accent2)">Create a client</a> of the type "Desktop app" and press "Download JSON".</li>
+                  <li>Choose the downloaded file here: <input type="file" id="google-client-file" accept=".json,application/json" onchange="readGoogleClientFile(this)" style="font-size:11px"></li>
+                </ol>
+                Google then warns that it has not verified the app, because it is your own: press "Advanced" and "Go to ...". You can also paste the two values by hand:
               </div>
               <input type="text" id="google-client-id" placeholder="Client ID" style="width:auto;flex:1;min-width:220px">
               <div class="pw-wrap">
@@ -636,12 +646,17 @@
             </div>
             <div id="microsoft-setup" style="display:none;gap:8px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border)">
               <div style="font-size:11px;color:var(--muted);flex-basis:100%">
-                Once, with your own Microsoft account: open
-                <a href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noopener" style="color:var(--accent2)">App registrations</a>,
-                press "New registration", allow "any organizational directory and personal Microsoft accounts", and add the platform
-                "Mobile and desktop applications" with this redirect URI:
-                <code id="microsoft-redirect-uri" style="font-size:10px;background:rgba(255,255,255,.05);padding:1px 4px;border-radius:3px"></code>.
-                Under Authentication, set "Allow public client flows" to Yes. Then paste the Application (client) ID here. No secret is needed.
+                Microsoft asks every mail app to be registered once. After that you only press "Sign in with Microsoft".
+                <ol style="margin:6px 0 6px 18px;line-height:1.7">
+                  <li><a href="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade" target="_blank" rel="noopener" style="color:var(--accent2)">Open App registrations</a> and press "New registration".
+                    If Microsoft says that your account has no directory, <a href="https://azure.microsoft.com/free" target="_blank" rel="noopener" style="color:var(--accent2)">make a free Azure account</a> first. It may ask for a payment card to check who you are.</li>
+                  <li>Give it any name, and choose the accounts "in any organizational directory and personal Microsoft accounts".</li>
+                  <li>Under "Redirect URI" choose "Public client/native (mobile &amp; desktop)" and paste
+                    <code id="microsoft-redirect-uri" style="font-size:10px;background:rgba(255,255,255,.05);padding:1px 4px;border-radius:3px"></code>
+                    <button class="btn btn-secondary btn-sm" onclick="navigator.clipboard.writeText(document.getElementById('microsoft-redirect-uri').textContent)">Copy</button>. Press "Register".</li>
+                  <li>Copy the "Application (client) ID" and paste it here. No secret is needed.</li>
+                </ol>
+                For Outlook.com and Hotmail, also switch on "Let devices and apps use IMAP" in <a href="https://outlook.live.com/mail/" target="_blank" rel="noopener" style="color:var(--accent2)">Outlook</a>, under Settings, Mail, Forwarding and IMAP.
               </div>
               <input type="text" id="microsoft-client-id" placeholder="Application (client) ID" style="width:auto;flex:1;min-width:220px">
               <button class="btn btn-accent btn-sm" onclick="saveMicrosoftConfig()">Save</button>
@@ -665,6 +680,7 @@
               <button class="btn btn-accent btn-sm" onclick="addEmailAccount()">+ Add Account</button>
               <span id="email-setup-status" style="font-size:12px;color:var(--muted)"></span>
             </div>
+            </div></details>
             <div id="email-accounts-list" style="display:flex;flex-direction:column;gap:4px"></div>
           </div>
 
@@ -684,7 +700,12 @@
               <div style="font-size:12px;color:var(--muted);padding:8px 10px">No account selected</div>
             </div>
             <div id="email-message-list" class="email-list" style="width:320px;flex-shrink:0;overflow-y:auto;border-right:1px solid var(--border)">
-              <div class="runner-placeholder">Add an account, pick it above, then Refresh.</div>
+              <div class="runner-placeholder" style="display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center">
+                <button class="btn btn-accent" onclick="setUpMailspring()">📧 Set up mail</button>
+                <div style="font-size:12px;max-width:260px;text-align:center">Google, Outlook, Yahoo, iCloud and others. You sign in the normal way in Mailspring, a free mail program that this button installs.</div>
+                <div class="mailspring-status" style="font-size:12px;max-width:260px;text-align:center"></div>
+                <button class="btn btn-secondary" onclick="document.getElementById('email-setup').style.display='flex'">Other mail accounts</button>
+              </div>
             </div>
             <div id="email-message-detail" class="email-detail" style="flex:1;overflow-y:auto">
               <div class="runner-placeholder">Select a message to read it.</div>
@@ -716,7 +737,7 @@
             <div id="calendar-setup" style="display:none;padding:12px;border:1px solid var(--border);border-radius:8px;flex-direction:column;gap:8px;flex-shrink:0">
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border)">
                 <button class="btn btn-accent btn-sm" onclick="startGoogleSignIn()">🔵 Sign in with Google</button>
-                <span style="font-size:11px;color:var(--muted)">Real Google Calendar read/write (not just the one-way ICS feed below) — set up once in the Email tab's ⚙ Google setup.</span>
+                <span style="font-size:11px;color:var(--muted)">Real Google Calendar read/write (not just the one-way ICS feed below) — needs the one-time ⚙ Google setup in the Email tab.</span>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap">
                 <select id="calendar-provider-select" style="width:auto;min-width:180px" onchange="onCalendarProviderChange()"></select>

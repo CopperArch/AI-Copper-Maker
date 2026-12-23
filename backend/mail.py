@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 from email import message_from_bytes
 from email.header import decode_header
 from email.message import EmailMessage as StdEmailMessage
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
 
 import httpx
@@ -26,6 +26,7 @@ from pydantic import BaseModel
 
 import cloud
 import core
+import mailspring
 from http_util import http_client
 
 router = APIRouter()
@@ -127,7 +128,7 @@ async def google_oauth_login(request: Request):
         "response_type": "code",
         "scope": GOOGLE_OAUTH_SCOPES,
         "access_type": "offline",       # needed to get a refresh_token back
-        "prompt": "consent",            # forces a fresh refresh_token every time
+        "prompt": "select_account consent",  # consent: forces a fresh refresh_token every time
         "state": state,
     }
     url = f"https://accounts.google.com/o/oauth2/v2/auth?{httpx.QueryParams(params)}"
@@ -151,7 +152,11 @@ async def google_oauth_callback(request: Request, code: str = "", state: str = "
             "redirect_uri": _google_redirect_uri(request),
         })
         if r.status_code != 200:
-            return RedirectResponse("/?google_oauth_error=token_exchange_failed")
+            try:
+                why = r.json().get("error_description") or r.json().get("error")
+            except ValueError:
+                why = f"HTTP {r.status_code}"
+            return RedirectResponse(f"/?{httpx.QueryParams(google_oauth_error=f'Google said: {why}')}")
         tokens = r.json()
         access_token = tokens["access_token"]
         refresh_token = tokens.get("refresh_token", "")
@@ -169,7 +174,7 @@ async def google_oauth_callback(request: Request, code: str = "", state: str = "
     pending_id = uuid.uuid4().hex
     _OAUTH_PENDING[pending_id] = {
         "email": email, "refresh_token": refresh_token, "access_token": access_token,
-        "calendars": calendars, "created": time.time(),
+        "calendars": calendars, "mail": "https://mail.google.com/" in tokens.get("scope", GOOGLE_OAUTH_SCOPES), "created": time.time(),
     }
     return RedirectResponse(f"/?google_oauth_pending={pending_id}")
 
@@ -179,7 +184,7 @@ async def google_oauth_pending(pending_id: str):
     p = _OAUTH_PENDING.get(pending_id)
     if not p:
         raise HTTPException(404, "That sign-in has expired — try again.")
-    return {"email": p["email"], "calendars": p["calendars"]}
+    return {"email": p["email"], "calendars": p["calendars"], "mail": p["mail"]}
 
 class GoogleOAuthConfirm(BaseModel):
     pending_id: str
@@ -192,15 +197,24 @@ async def google_oauth_confirm(req: GoogleOAuthConfirm):
     p = _OAUTH_PENDING.pop(req.pending_id, None)
     if not p:
         raise HTTPException(404, "That sign-in has expired — try again.")
+    if req.import_email and not p["mail"]:
+        raise HTTPException(400, "Google was not allowed to share your mail. Sign in again and tick the box for Gmail.")
 
     data = _load_google_oauth()
-    account_id = uuid.uuid4().hex[:12]
-    data.setdefault("accounts", []).append({
-        "id": account_id, "email": p["email"], "refresh_token": p["refresh_token"],
-    })
+    known = next((a for a in data.setdefault("accounts", []) if a["email"] == p["email"]), None)
+    if known:  # signed in again: what uses the account goes on with the new token
+        known["refresh_token"] = p["refresh_token"] or known["refresh_token"]
+    else:
+        known = {"id": uuid.uuid4().hex[:12], "email": p["email"], "refresh_token": p["refresh_token"]}
+        data["accounts"].append(known)
+    account_id = known["id"]
     _save_google_oauth(data)
 
-    if req.import_email:
+    def has(file: Path, **more) -> bool:
+        wanted = {"google_account_id": account_id, **more}
+        return any(all(a.get(k) == v for k, v in wanted.items()) for a in core._load_json_list(file))
+
+    if req.import_email and not has(core.EMAIL_ACCOUNTS_FILE):
         accounts = core._load_json_list(core.EMAIL_ACCOUNTS_FILE)
         accounts.append({
             "id": uuid.uuid4().hex[:12], "label": f"{p['email']} (Google Sign-In)", "provider": "gmail",
@@ -211,7 +225,7 @@ async def google_oauth_confirm(req: GoogleOAuthConfirm):
         })
         core._save_json_list(core.EMAIL_ACCOUNTS_FILE, accounts)
 
-    if req.import_calendar:
+    if req.import_calendar and not has(core.CALENDAR_ACCOUNTS_FILE, calendar_id=req.calendar_id):
         accounts = core._load_json_list(core.CALENDAR_ACCOUNTS_FILE)
         accounts.append({
             "id": uuid.uuid4().hex[:12], "label": f"{p['email']} (Google Sign-In)", "provider": "google",
@@ -242,6 +256,9 @@ async def _google_access_token(google_account_id: str) -> str:
             "refresh_token": acc["refresh_token"], "grant_type": "refresh_token",
         })
         if r.status_code != 200:
+            if "invalid_grant" in r.text:
+                raise RuntimeError(f"Google has ended the sign-in of {acc['email']}. Press \"Sign in with Google\" again. If this happens "
+                                   "every week, press \"Publish app\" in Google's console (step 3 of the Google setup).")
             raise RuntimeError(f"Google token refresh failed: {r.text[:300]}")
         return r.json()["access_token"]
 
@@ -351,11 +368,22 @@ async def microsoft_callback(request: Request, code: str = "", state: str = "", 
     _save_microsoft(data)
     accounts = [a for a in core._load_json_list(core.EMAIL_ACCOUNTS_FILE)
                 if not (a.get("email") == address and a.get("provider") == "outlook")]
-    accounts.append({
+    account = {
         "id": uuid.uuid4().hex[:12], "label": f"{address} (Microsoft Sign-In)", "email": address, "username": address,
         **{k: v for k, v in EMAIL_PROVIDERS["outlook"].items() if k.startswith(("imap", "smtp"))},
-        "provider": "outlook", "auth": "oauth", "app_password": ""})
-    core._save_json_list(core.EMAIL_ACCOUNTS_FILE, accounts)
+        "provider": "outlook", "auth": "oauth", "app_password": ""}
+    if _known_provider(address.rsplit("@", 1)[-1].lower()) == "outlook":  # a personal mailbox, not one of a company
+        account["smtp_host"] = "smtp-mail.outlook.com"
+    core._save_json_list(core.EMAIL_ACCOUNTS_FILE, accounts + [account])
+
+    def try_mailbox():
+        with _open_imap(account["imap_host"], account["imap_port"]) as imap:
+            _imap_login(imap, account, tokens["access_token"])
+    try:
+        await asyncio.to_thread(try_mailbox)
+    except Exception as e:
+        return _sign_in_page(f"You are signed in as {address}, but the mailbox does not open yet ({e}). In Outlook on the web, open Settings, Mail, "
+                             "Forwarding and IMAP, switch on \"Let devices and apps use IMAP\" and press Save. Then press Refresh in the app.")
     return _sign_in_page(f"Signed in as {address}.", done=True)
 
 
@@ -396,7 +424,7 @@ async def _access_token(account: dict) -> str:
 # calendar app) without needing per-provider write access.
 
 EMAIL_PROVIDERS = {
-    "gmail":    {"label": "Gmail",                      "imap_host": "imap.gmail.com",        "imap_port": 993, "smtp_host": "smtp.gmail.com",      "smtp_port": 587, "smtp_ssl": False, "key_url": "https://myaccount.google.com/apppasswords", "note": "Google wants an app password instead of your normal one (2-Step Verification must be on), or use \"Sign in with Google\" above."},
+    "gmail":    {"label": "Gmail",                      "imap_host": "imap.gmail.com",        "imap_port": 993, "smtp_host": "smtp.gmail.com",      "smtp_port": 587, "smtp_ssl": False, "key_url": "https://myaccount.google.com/apppasswords", "note": "Press \"Sign in with Google\" above. Or use an app password, which works at once but needs 2-Step Verification to be on."},
     "outlook":  {"label": "Outlook / Hotmail / Microsoft 365", "imap_host": "outlook.office365.com", "imap_port": 993, "smtp_host": "smtp.office365.com",  "smtp_port": 587, "smtp_ssl": False, "note": "Press \"Sign in with Microsoft\" above. Microsoft does not accept passwords from mail programs."},
     "yahoo":    {"label": "Yahoo Mail",                 "imap_host": "imap.mail.yahoo.com",   "imap_port": 993, "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 587, "smtp_ssl": False, "key_url": "https://login.yahoo.com/account/security/app-passwords", "note": "Yahoo wants an app password instead of your normal one."},
     "icloud":   {"label": "iCloud Mail",                "imap_host": "imap.mail.me.com",      "imap_port": 993, "smtp_host": "smtp.mail.me.com",    "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app-specific password at appleid.apple.com."},
@@ -525,7 +553,16 @@ async def email_providers():
 
 @router.get("/api/email/accounts")
 async def list_email_accounts():
-    return {"accounts": [core._redact_account(a) for a in core._load_json_list(core.EMAIL_ACCOUNTS_FILE)]}
+    own = [core._redact_account(a) for a in core._load_json_list(core.EMAIL_ACCOUNTS_FILE)]
+    return {"accounts": await mailspring.accounts() + own}
+
+
+async def _with_mailspring(work):
+    try:
+        return await work
+    except Exception as e:
+        raise HTTPException(502, str(e) or type(e).__name__)
+
 
 def _tls(host: str) -> ssl.SSLContext:
     """imaplib and smtplib accept any certificate unless they are given a context,
@@ -559,6 +596,11 @@ async def add_email_account(acc: EmailAccount):
             data[field] = data[field].strip()
     if not data.get("username"):
         data["username"] = data["email"]
+    if data["provider"] == "gmail":
+        # Google shows an app password in four groups, with spaces in between
+        data["app_password"] = "".join(data["app_password"].split())
+        if not re.fullmatch(r"[a-zA-Z]{16}", data["app_password"]):
+            raise HTTPException(400, "That is not a Google app password: those have 16 letters. Your normal Google password does not work here.")
     # Verify the credentials actually work before saving — otherwise a typo'd
     # or non-app-specific password (Gmail/Outlook/etc. reject your normal
     # account password over IMAP) silently "succeeds" here and only surfaces
@@ -566,6 +608,8 @@ async def add_email_account(acc: EmailAccount):
     try:
         await asyncio.to_thread(_test_imap_login, data["imap_host"], data["imap_port"], data["username"], data["app_password"])
     except imaplib.IMAP4.error as e:
+        if data["provider"] == "gmail" and "AUTHENTICATIONFAILED" in str(e):
+            raise HTTPException(400, "Google did not accept this address and app password. Check the address, and make the app password while signed in to that same account.")
         raise HTTPException(400, f"Login failed — check your email/app password: {e}")
     except Exception as e:
         raise HTTPException(400, f"Couldn't connect to {data['imap_host']}:{data['imap_port']} — {e}")
@@ -745,6 +789,13 @@ def _imap_fetch(account: dict, folder: str, limit: int, access_token: str = "") 
 
 @router.get("/api/email/{account_id}/messages")
 async def get_email_messages(account_id: str, folder: str = "INBOX", limit: int = 25):
+    if mailspring.is_ours(account_id):
+        messages = await _with_mailspring(mailspring.messages(account_id, folder, limit))
+        for m in messages:
+            body = m.pop("html")
+            m["body"] = (_html_to_text(body) if re.search(r"<\w+[^>]*>", body) else html.unescape(body)).strip()[:20000]
+        _harvest_contacts(messages)
+        return {"messages": messages}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -823,6 +874,8 @@ def _imap_list_folders(account: dict, access_token: str = "") -> list:
 
 @router.get("/api/email/{account_id}/folders")
 async def get_email_folders(account_id: str):
+    if mailspring.is_ours(account_id):
+        return {"folders": await _with_mailspring(mailspring.folders(account_id))}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -840,6 +893,9 @@ def _imap_delete(account: dict, folder: str, uid: str, access_token: str = ""):
 
 @router.delete("/api/email/{account_id}/messages/{uid}")
 async def delete_email_message(account_id: str, uid: str, folder: str = "INBOX"):
+    if mailspring.is_ours(account_id):
+        await _with_mailspring(mailspring.change("trash_threads", uid))
+        return {"ok": True}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -857,6 +913,9 @@ def _imap_mark_read(account: dict, folder: str, uid: str, access_token: str = ""
 
 @router.post("/api/email/{account_id}/messages/{uid}/read")
 async def mark_email_read(account_id: str, uid: str, folder: str = "INBOX"):
+    if mailspring.is_ours(account_id):
+        await _with_mailspring(mailspring.change("set_unread", uid, unread=False))
+        return {"ok": True}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -900,6 +959,9 @@ def _imap_archive(account: dict, folder: str, uid: str, access_token: str = "") 
 
 @router.post("/api/email/{account_id}/messages/{uid}/archive")
 async def archive_email_message(account_id: str, uid: str, folder: str = "INBOX"):
+    if mailspring.is_ours(account_id):
+        await _with_mailspring(mailspring.change("archive_threads", uid))
+        return {"ok": True, "archived_to": "Archive"}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -926,6 +988,8 @@ def _imap_empty_folder(account: dict, folder: str, access_token: str = "") -> in
 
 @router.post("/api/email/{account_id}/folders/empty")
 async def empty_email_folder(account_id: str, folder: str):
+    if mailspring.is_ours(account_id):
+        raise HTTPException(400, "Please empty this folder in Mailspring itself.")
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -1042,6 +1106,10 @@ async def send_email(req: SendEmailRequest):
     # Explicit user-triggered send only — nothing in this app calls this
     # endpoint automatically. Reply drafting (above) never reaches this path
     # on its own; the frontend requires the user to pick a draft and click Send.
+    if mailspring.is_ours(req.account_id):
+        body = "<br>".join(html.escape(req.body).splitlines())
+        await _with_mailspring(mailspring.send(req.account_id, [a for a in getaddresses([req.to]) if a[1]], req.subject, body))
+        return {"ok": True}
     account = _get_email_account(req.account_id)
     access_token = await _access_token(account)
 
