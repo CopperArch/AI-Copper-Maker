@@ -976,8 +976,12 @@ async def _call_openai_compatible_cloud(provider: str, model: str, messages: lis
         return r  # unreachable, satisfies static analysis
 
     def _worked(r) -> bool:
-        # OpenRouter also reports a failing model inside an answer that says 200
-        return r.status_code == 200 and '"choices"' in r.text
+        # OpenRouter also reports a failing model inside an answer that says
+        # 200, and some free models answer with nothing at all.
+        try:
+            return r.status_code == 200 and bool((r.json()["choices"][0]["message"]["content"] or "").strip())
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return False
 
     r = await _post(model)
     fallback_note = ""
@@ -993,7 +997,7 @@ async def _call_openai_compatible_cloud(provider: str, model: str, messages: lis
                 r2 = await _post(other, max_attempts=1)
                 if _worked(r2):
                     r, served_model = r2, other
-                    fallback_note = f"_(**{model}** is busy, so **{r2.json().get('model') or other}** answered instead.)_\n\n"
+                    fallback_note = f"_(**{model}** gave no answer, so **{r2.json().get('model') or other}** answered instead.)_\n\n"
                     break
                 if "free-models-per-" in r2.text:
                     r, allowance_used = r2, True
@@ -1015,6 +1019,8 @@ async def _call_openai_compatible_cloud(provider: str, model: str, messages: lis
     if allowance_used:
         reason = ("You have used up your free messages for now. " + ("They start again at midnight UTC. " if "per-day" in reason else "Wait a minute. ")
                   + "Until then, choose a model on this computer or a paid one.")
+    elif r.status_code == 200 and '"choices"' in r.text:
+        reason = "The model gave an empty answer. Try again, or choose another model."
     elif r.status_code == 429 and model in await _free_models_for_provider(provider):
         reason = "This free model and the others that were tried are busy. Try again in a minute, or choose another model."
     return f"{label} couldn't complete this request (HTTP {r.status_code}): {reason}", {}
@@ -1027,9 +1033,10 @@ _NO_CHAT = re.compile(r"/lyria|/toolcall")
 
 def _stand_ins(model: str, free_models: list[str]) -> list[str]:
     """Other free models to ask when this one is busy, OpenRouter's own choice
-    of whichever is free first. Its list also holds second names ("~")."""
+    of whichever is free first and very small ones last. Its list also holds
+    second names ("~")."""
     usable = [m for m in free_models if m != model and not m.startswith("~") and not _NO_CHAT.search(m)]
-    return sorted(usable, key=lambda m: m != "openrouter/free")
+    return sorted(usable, key=lambda m: (m != "openrouter/free", bool(re.search(r"-\d(\.\d+)?b\b", m))))
 
 
 def _reason(body: str) -> str:
@@ -1261,12 +1268,94 @@ async def _llm_complete(model: str, messages: list, timeout: int = 120) -> str:
         return r.json().get("message", {}).get("content", "")
 
 
+FIRST_WORD_TIMEOUT = 90  # seconds a free model gets to start writing
+NEXT_WORD_TIMEOUT = 60  # and to go on; what it wrote by then is kept
+
+
+BUSY_WAIT = 20  # seconds until all free models are asked again
+MOST_WAITS = 30  # in a row, with nobody writing anything
+_GO_ON = ("Your answer was cut off. Go on from the exact character where it stops, so that both parts can be joined. "
+          "Repeat nothing, add no introduction and no new code fence.")
+
+
+async def _draft_with_openrouter(model: str, messages: list, api_key: str):
+    """Streams a long piece of writing, such as a whole project. Free models
+    can think for minutes before the first word, so they are asked not to; the
+    next one gets its turn when one is busy or silent. An answer that is cut
+    off, by the model's own maximum too, is continued by the next model, for as
+    long as it takes.
+    Yields pieces of text, and the usage as a dict. Raises RuntimeError if
+    nobody answers."""
+    free_models = await _free_models_for_provider("openrouter")
+    free = model in free_models
+    reason, asked, written, usage = "", 0, "", {}
+    others = _stand_ins(model, free_models)[:MOST_STAND_INS] if free else []
+    order, waits, busy = [model, *others], 0, False
+    todo = [(m, free) for m in order]
+    async with http_client(timeout=ANSWER_TIMEOUT) as client:
+        while todo or (free and busy and waits < MOST_WAITS):
+            if not todo:
+                await asyncio.sleep(BUSY_WAIT)
+                waits, busy, todo = waits + 1, False, [(m, True) for m in order]
+            target, quick = todo.pop(0)
+            so_far = [{"role": "assistant", "content": written}, {"role": "user", "content": _GO_ON}] if written else []
+            body = {"model": target, "messages": messages + so_far, "stream": True, **({"reasoning": {"enabled": False}} if quick else {})}
+            asked += 1
+            wrote = cut = False
+            try:
+                async with asyncio.timeout(FIRST_WORD_TIMEOUT if free else None) as limit, client.stream(
+                        "POST", f"{OPENAI_COMPATIBLE_BASE_URLS['openrouter']}/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}"}, json=body) as r:
+                    if r.status_code != 200:
+                        reason = _reason((await r.aread()).decode(errors="replace"))
+                        if r.status_code == 400 and quick and "reasoning" in reason.lower():
+                            todo.insert(0, (target, False))  # this one cannot do without
+                        if "free-models-per-" in reason:
+                            reason = "you have used up your free messages for now. Choose a model on this computer or a paid one, or go on later."
+                            busy = False
+                            break
+                        busy = busy or r.status_code == 429 or r.status_code >= 500
+                        continue
+                    async for line in iter_lines(r):
+                        if not line.startswith("data: {"):
+                            continue
+                        data = json.loads(line[6:])
+                        if data.get("error"):
+                            reason, cut = str(data["error"].get("message")), True
+                            break
+                        for choice in data.get("choices") or []:
+                            if text := (choice.get("delta") or {}).get("content"):
+                                wrote = wrote or bool(text.strip())
+                                if wrote and free:
+                                    limit.reschedule(asyncio.get_running_loop().time() + NEXT_WORD_TIMEOUT)
+                                written += text
+                                yield text
+                            cut = cut or choice.get("finish_reason") == "length"
+                        for name in ("prompt_tokens", "completion_tokens"):
+                            usage[name] = usage.get(name, 0) + ((data.get("usage") or {}).get(name) or 0)
+            except TimeoutError:
+                reason, cut = "it did not start writing", True
+            except httpx.HTTPError as e:
+                reason, cut = str(e) or type(e).__name__, True
+            if wrote:
+                if not cut or written.count(written[-200:]) > 3:  # done, or going round in circles
+                    break
+                at = order.index(target) + 1
+                order, waits, busy = order[at:] + order[:at], 0, False
+                todo = [(m, free) for m in order]
+    if written.strip():
+        yield usage
+        return
+    raise RuntimeError(f"OpenRouter couldn't complete this request ({asked} model(s) asked): {reason or 'empty answer'}")
+
+
 async def _stream_chat_ndjson(model: str, messages: list, timeout: int = 600):
     """Shared streaming body for the token-by-token drafting endpoints below
     (App Analyzer, Project Generator, etc). For local Ollama this proxies
     its own /api/chat stream through unchanged. Local OpenAI-compatible
     servers (LM Studio / llama.cpp / AirLLM) stream token-by-token through
-    the shared OpenAI-compatible generator. Cloud providers are still
+    the shared OpenAI-compatible generator. OpenRouter streams through
+    _draft_with_openrouter. The other cloud providers are still
     called non-streaming via _call_cloud_model and yield the whole result
     as a single chunk. All cases use the {"message": {"content": ...}}
     shape Ollama's stream uses line-by-line — the frontend's parser just
@@ -1274,6 +1363,21 @@ async def _stream_chat_ndjson(model: str, messages: list, timeout: int = 600):
     if _is_cloud_model(model):
         system = next((m["content"] for m in messages if m["role"] == "system"), "")
         convo = [m for m in messages if m["role"] != "system"]
+        provider, name = model.split("/", 1)
+        if provider == "openrouter" and (api_key := core._load_api_keys().get(provider)):
+            usage = {}
+            try:
+                async for piece in _draft_with_openrouter(name, messages, api_key):
+                    if isinstance(piece, dict):
+                        usage = piece
+                    else:
+                        yield (json.dumps({"message": {"content": piece}}) + "\n").encode()
+            except RuntimeError as e:
+                yield (json.dumps({"error": str(e)}) + "\n").encode()
+                return
+            yield (json.dumps({"message": {"content": ""}, "done": True, "prompt_eval_count": usage.get("prompt_tokens", 0),
+                               "eval_count": usage.get("completion_tokens", 0)}) + "\n").encode()
+            return
         text, _usage = await _call_cloud_model(model, convo, system)
         yield (json.dumps({"message": {"content": text}, "done": True}) + "\n").encode()
         return

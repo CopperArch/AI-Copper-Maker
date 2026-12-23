@@ -492,6 +492,94 @@ class SignInTests(unittest.TestCase):
             ask, asked = self.busy({"a:free"}, status=status)
             self.assertIn("answered instead", asyncio.run(ask("a:free")))
 
+    def test_a_draft_streams_and_moves_on_to_a_model_that_writes(self):
+        asked = []
+
+        def openrouter(request):
+            body = json.loads(request.content)
+            asked.append((body["model"], "reasoning" in body))
+            if body["model"] == "a:free":
+                return httpx.Response(429, json={"error": {"message": "busy"}})
+            if body["model"] == "b:free":
+                return httpx.Response(200, text='data: {"choices": [{"delta": {"reasoning": "hm"}}]}\n\ndata: [DONE]\n\n')
+            if "reasoning" in body:
+                return httpx.Response(400, json={"error": {"message": "Reasoning is mandatory for this endpoint"}})
+            return httpx.Response(200, text=': PROCESSING\n\ndata: {"choices": [{"delta": {"content": "one "}}]}\n\n'
+                                            'data: {"choices": [{"delta": {"content": "two"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 2}}\n\n')
+
+        async def draft(model, free):
+            with patch.object(cloud, "http_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(openrouter))), \
+                    patch.object(core, "_load_api_keys", return_value={"openrouter": "k"}), \
+                    patch.dict(cloud.GATEWAY_LIVE_PRICING_FETCHERS, {"openrouter": AsyncMock(return_value={m: {"is_free": True} for m in free})}):
+                return [json.loads(line) async for line in cloud._stream_chat_ndjson(f"openrouter/{model}", [{"role": "user", "content": "x"}])]
+        lines = asyncio.run(draft("a:free", ["a:free", "b:free", "c:free"]))
+        self.assertEqual("".join(l["message"]["content"] for l in lines), "one two")
+        self.assertEqual(lines[-1]["prompt_eval_count"], 3)
+        self.assertEqual(asked, [("a:free", True), ("b:free", True), ("c:free", True), ("c:free", False)])
+        with patch.object(cloud, "BUSY_WAIT", 0):
+            self.assertIn("busy", asyncio.run(draft("a:free", ["a:free"]))[-1]["error"])
+        asked.clear()
+        asyncio.run(draft("paid", []))
+        self.assertEqual(asked, [("paid", False)])
+
+    def test_a_draft_that_is_cut_off_is_continued(self):
+        class Stalls(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"choices": [{"delta": {"content": "one "}}]}\n\n'
+                await asyncio.sleep(30)
+
+        def run(answers, free=("a:free", "b:free")):
+            sent = []
+
+            def openrouter(request):
+                sent.append(json.loads(request.content))
+                answer = answers[len(sent) - 1] if len(sent) <= len(answers) else 429
+                if answer == "stall":
+                    return httpx.Response(200, stream=Stalls())
+                if answer == 429:
+                    return httpx.Response(429, json={"error": {"message": "busy"}})
+                text, finish = answer
+                return httpx.Response(200, text="data: " + json.dumps({"choices": [{"delta": {"content": text}, "finish_reason": finish}],
+                                                                       "usage": {"prompt_tokens": 1, "completion_tokens": 2}}) + "\n\n")
+
+            async def draft():
+                with patch.object(cloud, "http_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(openrouter))), \
+                        patch.object(cloud, "NEXT_WORD_TIMEOUT", 0.05), patch.object(cloud, "BUSY_WAIT", 0), \
+                        patch.dict(cloud.GATEWAY_LIVE_PRICING_FETCHERS, {"openrouter": AsyncMock(return_value={m: {"is_free": True} for m in free})}):
+                    return [piece async for piece in cloud._draft_with_openrouter("a:free", [{"role": "user", "content": "x"}], "k")]
+            *pieces, usage = asyncio.run(draft())
+            return "".join(pieces), usage, sent
+        self.assertEqual([m["model"] for m in run([("1", "length"), ("2", "length"), ("3", "stop")])[2]], ["a:free", "b:free", "a:free"])
+        self.assertEqual(run([("1", "length"), 429, 429, 429, 429, ("2", "stop")])[0], "12")  # waits until one is free
+        text, usage, sent = run(["stall", 429, ("two ", "length"), ("three", "stop")])
+        self.assertEqual((text, usage["completion_tokens"]), ("one two three", 4))
+        self.assertEqual([m["content"] for m in sent[-1]["messages"]][:2], ["x", "one two "])
+        self.assertEqual(run([("half", "length")])[0], "half")  # nobody can go on
+        text, _, sent = run([("again " * 40, "length")] * 50)
+        self.assertLess(len(sent), 5)
+        self.assertEqual(run([("a", "length"), ("b", "stop")], free=())[0], "ab")
+
+    def test_an_empty_answer_counts_as_none(self):
+        def ask(answers):
+            asked = []
+
+            def openrouter(request):
+                asked.append(json.loads(request.content)["model"])
+                return httpx.Response(200, json={"model": asked[-1], "usage": {}, "choices": [{"message": {"content": answers.get(asked[-1])}}]})
+            free = {m: {"is_free": True} for m in ("tiny-1.7b:free", "a:free", "openrouter/free")}
+
+            async def run():
+                return (await cloud._call_openai_compatible_cloud("openrouter", "openrouter/free", [{"role": "user", "content": "x"}], "", "k"))[0]
+            with patch.object(cloud, "http_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(openrouter))), \
+                    patch.dict(cloud.GATEWAY_LIVE_PRICING_FETCHERS, {"openrouter": AsyncMock(return_value=free)}):
+                return asyncio.run(run()), asked
+        text, asked = ask({"openrouter/free": " ", "tiny-1.7b:free": "small", "a:free": "hi"})
+        self.assertTrue(text.endswith("hi"))
+        self.assertEqual(asked, ["openrouter/free", "a:free"])
+        text, asked = ask({})
+        self.assertIn("empty answer", text)
+        self.assertEqual(len(asked), 3)
+
     def test_a_used_up_allowance_and_paid_models_are_not_passed_on(self):
         ask, asked = self.busy({"a:free"}, "Rate limit exceeded: free-models-per-day")
         self.assertRegex(asyncio.run(ask("a:free")), r"couldn't complete this request .*midnight UTC")
@@ -981,6 +1069,28 @@ require('left-pad');
         names = project_check.read_files("".join(f"=== FILE: {n} ===\nx\n=== END FILE ===\n" for n in ("### Update `a.js`", "Settings for it", "../e.js", "C:/e.js", "src/a b.js")))[0]
         self.assertEqual(list(names), ["src/a b.js"])
 
+    def test_scripts_that_declare_the_same_name_are_found(self):
+        files = {"index.html": '<script src="a.js"></script>\n<script>\n    let state = 1;\n    function f() {\n      let inner = 1;\n    }\n</script>\n<script src="b.js"></script>',
+                 "a.js": "const size = 1;\nvar shared = 1;\n", "b.js": "const state = 2;\nlet size = 2;\nvar shared = 2;\nlet inner = 1;\n"}
+        found = dict(project_check._clashes(files))
+        self.assertEqual(sorted(found), ["b.js", "index.html"])
+        self.assertIn("declares state, just like b.js", found["index.html"])
+        self.assertIn("declares size again, which a.js", found["b.js"])
+        self.assertEqual(project_check._clashes({**files, "b.js": "function other() {}\n"}), [])
+
+    def test_a_game_gets_a_name_of_its_own(self):
+        rules = "The game is set in Vice City, in the state of Leonida."
+        self.assertEqual(project_check._borrowed("Vice City Stories", "gta 6", rules), ["Vice City Stories", "Vice City"])
+        self.assertEqual(project_check._borrowed("GTA6 Clone", "gta 6", rules), ["GTA6 Clone"])
+        self.assertEqual(project_check._borrowed("Neon Harbor", "gta 6", rules), [])
+        files = {"index.html": "<title>Vice City Stories</title><h1>VICE CITY</h1>", "a.js": "class ViceCity {}\nconst k = 'gta6_highscore', viceCity = 1;", "package.json": '{"name": "gta-6"}'}
+        project_check.rename_game(files, ["Vice City Stories", "Vice City", "gta 6"], "Neon Harbor")
+        self.assertEqual(files, {"index.html": "<title>Neon Harbor</title><h1>NEON HARBOR</h1>", "package.json": '{"name": "neon-harbor"}',
+                                 "a.js": "class NeonHarbor {}\nconst k = 'neonHarbor_highscore', neonHarbor = 1;"})
+        files = {"a.js": "class Snake {}\nconst snake = new Snake();"}
+        project_check.rename_game(files, ["snake"], "Neon Coil")
+        self.assertEqual(files["a.js"], "class NeonCoil {}\nconst snake = new NeonCoil();")
+
     def test_module_code_is_taken_out_of_plain_page_scripts(self):
         files = {"package.json": '{"main": "main.js", "devDependencies": {"electron": "latest"}}', "main.js": "const { app } = require('electron');\n",
                  "index.html": '<script src="config.js"></script>\n<script src="main.js"></script>\n', "config.js": "export const a = 1;\nmodule.exports = a;\nexport { a };\n",
@@ -1012,7 +1122,7 @@ require('left-pad');
 
     def test_a_repair_that_makes_it_worse_is_refused(self):
         content = "=== FILE: a.json ===\n{\"speed\": 1}\n=== END FILE ==="
-        result, asked = self.repair(content, ["=== FILE: a.json ===\n{\n=== END FILE ==="], ["speed is not defined"])
+        result, asked = self.repair(content, ["=== FILE: a.json ===\n{\n=== END FILE ==="] * 3, ["speed is not defined"])
         self.assertIn("speed is not defined", asked[0])
         self.assertEqual((result["files"]["a.json"], result["problems"]), ('{"speed": 1}\n', ["speed is not defined"]))
 
