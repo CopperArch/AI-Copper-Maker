@@ -55,7 +55,8 @@ jobs:
       - name: Install as a user would, with Ollama and the login agent
         run: |
           # skip the model download, no language servers, start with the Mac
-          printf '6\nn\ny\n' | ./install.sh
+          set -o pipefail
+          printf '6\nn\ny\n' | ./install.sh 2>&1 | tee install.log
           for _ in $(seq 60); do curl -fs http://127.0.0.1:8081/api/version && break; sleep 1; done
           curl -fs http://127.0.0.1:8081/ | grep "<title>"
           curl -fs http://127.0.0.1:8081/api/system/ram | tee ram.json
@@ -69,7 +70,11 @@ jobs:
           grep -q 42 run.txt
           ollama ps
       - if: failure()
-        run: cat ~/Library/Logs/LLMCoder/*.log /tmp/ollama.log | tail -n 80
+        run: |
+          for log in install.log ~/Library/Logs/LLMCoder/stderr.log /tmp/ollama.log; do
+            [ -s "$log" ] || continue
+            echo "::error title=$(basename "$log")::$(tail -n 25 "$log" | perl -pe 's/\e\[[0-9;]*m//g; s/%/%25/g; s/\r/ /g; s/\n/%0A/')"
+          done
 
   docker:
     name: Docker, ${{ matrix.os }}
