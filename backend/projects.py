@@ -195,23 +195,25 @@ No server, no network requirement — everything works offline after install.
 
     if req.platform == "game":
         version_guidance += f"""
-It is a GAME that has to play exactly like the original {req.app_name}:
-- Same rules, controls, scoring, speeds, timing, level layout, difficulty curve,
-  lives and win/lose conditions. Work with the original's real numbers. Where you
-  are not certain of one, put it in config.js with a comment saying so.
+It is an ORIGINAL GAME in the same genre as {req.app_name}, for people who enjoy that kind of game:
+- Give it its own title, setting, characters, story, levels, look and music. Nothing in
+  it may be named after, drawn like or laid out like {req.app_name}. The project's name
+  above only says which genre is meant: use your own title everywhere in the game.
+- Take from the genre what makes it fun: the kind of rules, controls, pace and
+  difficulty curve players expect. Put speeds, timings and scores in config.js.
+- Choose a scope that you can finish completely, and make that part polished.
 - index.html loads the game with plain <script> tags, so it also runs by opening
   index.html in a browser. No modules, no build step, no game engine to download.
-- Draw on a <canvas> at the original's resolution, scaled up without blurring. Use a
+- Draw on a <canvas>, scaled to the window without blurring. Use a
   fixed time step, so that the speed is the same on every screen.
 - Title screen, pause, game over, high score kept in localStorage, keyboard and gamepad.
-- Draw all graphics in code and make all sounds with Web Audio. Do not copy the
-  original's artwork, music, characters' names or logo: they belong to its makers.
+- Draw all graphics in code and make all sounds and music with Web Audio.
 - For anything the person adds themselves, load assets/<name>.png or .wav when it
   exists and fall back to the drawn version when it does not.
 """
         if req.game_rules:
             version_guidance += f"""
-HOW THE ORIGINAL WORKS (trust this over your memory):
+ABOUT THE GENRE (how {req.app_name} is played; learn from it, do not copy its content):
 {req.game_rules}
 """
 

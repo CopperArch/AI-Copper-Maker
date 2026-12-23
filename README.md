@@ -19,9 +19,9 @@ Free software under the [GNU General Public License 3.0](LICENSE): use it, chang
 - **Free online models are in the picker** — the list is OpenRouter's own, as it is that hour. Pick one and go. OpenRouter needs an account (free, no card) and limits how many free messages you can send a day.
 - **Get a key** — every provider's name and button open the page where that provider hands out keys.
 
-### Recreate a game from its own files
-- **Just ask** — type *make me a game identical to …* in the chat.
-- **Reads a game you have** — pick an installed game (Steam, Epic, GOG, itch), or give its folder or file, in Generate Project. The app sees what the game was made with, fetches the right open-source tool and turns the game back into code, levels and numbers. The model writes a design from that, saved as `DESIGN.md`, and the new game is built from it. If a free model reaches its daily limit, generate again later and it carries on.
+### Make a game like one you enjoy
+- **Just ask** — type *make me a game like …* in the chat. You get an original game of that kind, with its own name, characters, art, levels and music.
+- **Reads a game you have** — pick an installed game (Steam, Epic, GOG, itch), or give its folder or file, in Generate Project. The app sees what the game was made with, fetches the right open-source tool and reads its code. The model writes design notes about how that kind of game works, saved as `DESIGN.md`, and builds a new game with them. If a free model reaches its daily limit, generate again later and it carries on.
 
 | Made with | Read by |
 |---|---|
@@ -34,7 +34,7 @@ Free software under the [GNU General Public License 3.0](LICENSE): use it, chang
 | LÖVE, RPG Maker MV/MZ, Ren'Py, web and Electron | the app itself |
 | Its maker's own engine | [Ghidra](https://github.com/NationalSecurityAgency/ghidra), which can take hours |
 
-  Unreal Engine games and encrypted games cannot be read; those are recreated from their written rules. On ARM64 Linux there are no builds of the tools for Godot, GameMaker and own engines. How close the result gets depends on the model: a small game can come out much like the original, a huge one will not. The original's artwork, music and characters are not copied. Only read games you have the right to.
+  Unreal Engine games and encrypted games cannot be read; for those it goes by what is written about them. On ARM64 Linux there are no builds of the tools for Godot, GameMaker and own engines. How good the result gets depends on the model: a small game can come out well, a huge one will not. Only read games you have the right to.
 - **No size or time limits** on reading apps and games or downloading remakes.
 
 ### Licence

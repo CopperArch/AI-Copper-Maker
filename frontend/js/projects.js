@@ -345,7 +345,11 @@ async function studyGame(model, name, path) {
 // "make me a game identical to X" typed in the chat: the name X, or ''.
 function gameAskedFor(text) {
   const found = text.match(/^(?:please |can you |could you )*(?:make|build|create|write|clone|copy|recreate|remake)\b.{0,40}?\b(?:game|clone|copy|remake)\b.{0,30}?\b(?:identical(?: to)?|same as|exactly like|just like|like|of)\s+(?:the\s+(?:game\s+)?)?([^\n.!?]{2,60})[.!?]*$/i);
-  return found ? found[1].trim() : '';
+  if (found) return found[1].trim();
+  // "recreate gta 6 from start to finish": could be something else, so ask.
+  const maybe = text.match(/^(?:please |can you |could you )*(?:recreate|remake|clone|copy)\s+(?:the\s+)?(?:game\s+)?([\w][\w :'&!.-]{1,40}?)(?:[,.]?\s+(?:from|with|the whole|the full|exactly|completely|including|and|as|in|game)\b[^\n]*)?[.!?]*$/i);
+  if (!maybe || /\b(app|page|site|website|repo|repository|file|folder|function|code|project|this|that|it|my|button|layout|design|table)\b/i.test(maybe[1])) return '';
+  return confirm(`Make an original game in the style of "${maybe[1]}"? It gets its own name, characters, art and levels.`) ? maybe[1].trim() : '';
 }
 
 function recreateGame(name) {
