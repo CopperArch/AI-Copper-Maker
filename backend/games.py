@@ -26,8 +26,6 @@ router = APIRouter()
 LIST_URL = "https://codeload.github.com/opengaming/osgameclones/tar.gz/refs/heads/master"
 LIST_FILE = Path(__file__).parent.parent / "vendor" / "osgameclones.json"
 LIST_DAYS = 30
-RULES_CHARS = 6000
-MAX_DOWNLOAD = 1 << 30
 HEADERS = {"User-Agent": "AI-Copper-Maker"}
 
 
@@ -101,10 +99,12 @@ async def _rules(client, name: str, title: str) -> dict | None:
         response.raise_for_status()
         return response.json()["query"]
 
-    titles = [unquote(title.rsplit("/wiki/", 1)[-1])] if title else []
-    if not titles:
+    if title:
+        titles = [unquote(title.rsplit("/wiki/", 1)[-1])]
+    else:
         hits = (await ask(list="search", srlimit=5, srsearch=f"{name} video game"))["search"]
         titles = [hit["title"] for hit in hits if _key(name) in _key(hit["title"])]
+        titles.append(name.strip())  # Wikipedia leads short names such as "gta6" to the full one
     for title in titles:
         pages = (await ask(prop="extracts", explaintext=1, redirects=1, titles=title))["pages"]
         text = next(iter(pages.values())).get("extract") or ""
@@ -112,7 +112,7 @@ async def _rules(client, name: str, title: str) -> dict | None:
             continue
         section = re.search(r"^== *(?:Gameplay|Rules|Game ?play and .*?) *==\n(.*?)(?=^== |\Z)", text, re.S | re.M | re.I)
         return {"title": title, "url": "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_")),
-                "text": (section.group(1) if section else text).strip()[:RULES_CHARS]}
+                "text": (section.group(1) if section else text).strip()}
     return None
 
 
@@ -137,7 +137,7 @@ async def find_game(name: str):
         listed = await attempt("The list of remakes", _game_list(client), {"games": [], "originals": []})
         original, remakes = _match(listed, name)
         rules = await attempt("Wikipedia", _rules(client, name, original["wikipedia"] if original else ""), None)
-        return {"remakes": remakes[:15], "total": len(remakes), "github": await github, "rules": rules, "problems": problems}
+        return {"remakes": remakes, "github": await github, "rules": rules, "problems": problems}
 
 
 class DownloadGameRequest(BaseModel):
@@ -161,12 +161,8 @@ async def download_game(req: DownloadGameRequest):
         async with http_util.http_client(timeout=60, follow_redirects=True, headers=HEADERS) as client, \
                 client.stream("GET", f"https://codeload.github.com/{owner}/{name}/tar.gz/HEAD") as response:
             response.raise_for_status()
-            size = 0
             with archive.open("wb") as out:
                 async for chunk in response.aiter_bytes(1 << 20):
-                    size += len(chunk)
-                    if size > MAX_DOWNLOAD:
-                        raise HTTPException(413, "This project is larger than 1 GB")
                     out.write(chunk)
         await asyncio.to_thread(rea._unpack, archive, target)
     except httpx.HTTPError as e:

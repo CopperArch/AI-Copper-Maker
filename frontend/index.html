@@ -63,6 +63,7 @@
       <select id="model-select">
         <option value="">Loading models...</option>
       </select>
+      <button id="openrouter-btn" class="btn btn-secondary btn-sm btn-full" style="margin-top:6px" onclick="connectProvider('openrouter')">🔑 Sign in to OpenRouter (free models)</button>
       <div id="model-warning" style="display:none;margin-top:6px;padding:6px 8px;background:rgba(210,153,34,.1);border:1px solid rgba(210,153,34,.3);border-radius:6px;font-size:11px;color:var(--warn)">
         <div id="model-warning-text"></div>
         <button id="model-switch-btn" class="btn btn-secondary btn-sm btn-full" style="display:none;margin-top:6px" onclick="switchToSuggestedModel()"></button>
@@ -538,7 +539,8 @@
         <div style="margin-top:20px;padding-top:20px;border-top:1px solid var(--border)">
           <h3 style="font-size:14px;margin-bottom:12px">Cloud AI Providers</h3>
           <p style="font-size:12px;color:var(--muted);margin-bottom:8px">
-            Add your own API key to use Claude, ChatGPT, or Gemini alongside your local models.
+            Sign in to OpenRouter, or add your own API key to use Claude, ChatGPT, or Gemini alongside your local models.
+            Click a provider's name to go to the page where you get its key.
             Keys are stored locally in <code>api_keys.json</code> (never committed to git, never sent
             anywhere except that provider's own API) and never redisplayed once saved.
           </p>
@@ -869,6 +871,7 @@
 <script src="js/sending.js"></script>
 <script src="js/try-page.js"></script>
 <script src="js/projects.js"></script>
+<script src="js/connect.js"></script>
 <script src="js/models.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/runner.js"></script>

@@ -1,16 +1,18 @@
 """Local and cloud model lists, downloads, API key screens and rankings."""
 import asyncio
+import base64
 import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import time
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 import cloud
@@ -63,30 +65,6 @@ CATALOG = [
     {"name": "gemma3:4b-it", "desc": "Google Gemma 3 4B — multimodal assistant", "size_gb": 4.5, "category": "vision", "provider": "ollama", "source": "local"},
     {"name": "stable-diffusion-xl-base-1.0", "desc": "Stable Diffusion XL image generation", "size_gb": 6.5, "category": "image-gen", "provider": "ollama", "source": "local"},
     {"name": "flux-schnell", "desc": "Flux Schnell — fast image generation", "size_gb": 4.5, "category": "image-gen", "provider": "ollama", "source": "local"},
-    {"name": "z-ai/glm-5.2:free", "desc": "Large-scale reasoning model from Z.ai. Supports text input/output with 1M-token context window. Best for long-horizon agent workflows, project-level software engineering, and complex reasoning tasks.", "size_gb": None, "category": "coding", "provider": "openrouter", "source": "online", "hf_id": "z-ai/glm-5.2", "rank": 1, "good_at": ["reasoning", "agentic workflows", "software engineering", "long-context tasks"], "context_length": 32768},
-    {"name": "thinkingmachines/inkling:free", "desc": "Open-weight multimodal MoE model with 41B active parameters out of 975B total. Designed for general-purpose reasoning, coding, agentic and tool-use systems.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "thinkingmachines/inkling", "rank": 2, "good_at": ["coding", "reasoning", "agentic workflows", "multimodal", "general-purpose"], "context_length": 1048576},
-    {"name": "openrouter/free", "desc": "Router that selects free models at random from available free models. Smartly filters for models supporting features needed (image understanding, tool calling, structured outputs).", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "openrouter/free", "rank": 3, "good_at": ["general use", "multimodal"], "context_length": 200000},
-    {"name": "poolside/laguna-xs-2.1:free", "desc": "Latest coding agent model in the 33B-A3B category. Combines speed and coding performance for agentic workflows.", "size_gb": None, "category": "coding", "provider": "openrouter", "source": "online", "hf_id": "poolside/laguna-xs-2.1", "rank": 4, "good_at": ["coding", "agentic workflows"], "context_length": 262144},
-    {"name": "poolside/laguna-s-2.1:free", "desc": "Latest coding agent model from Poolside. 118B total parameters with 8B active, scoring 70.2% on Terminal-Bench 2.1.", "size_gb": None, "category": "coding", "provider": "openrouter", "source": "online", "hf_id": "poolside/laguna-s-2.1", "rank": 5, "good_at": ["coding", "agentic workflows", "terminal tasks"], "context_length": 262144},
-    {"name": "cohere/north-mini-code:free", "desc": "Cohere's first agentic coding model and debut of the North family. Sparse MoE with 30B total parameters and 3B active, optimized for agentic coding.", "size_gb": None, "category": "coding", "provider": "openrouter", "source": "online", "hf_id": "cohere/north-mini-code", "rank": 6, "good_at": ["coding", "agentic workflows"], "context_length": 256000},
-    {"name": "nvidia/nemotron-3.5-lightning:free", "desc": "Open MoE model from NVIDIA with 3B active parameters out of 30B total. Suited for high-throughput agentic workloads and specialized tasks.", "size_gb": None, "category": "coding", "provider": "openrouter", "source": "online", "hf_id": "nvidia/nemotron-3.5-lightning", "rank": 7, "good_at": ["agentic workflows", "high-throughput"], "context_length": 1000000},
-    {"name": "nvidia/nemotron-3-super-120b-a12b:free", "desc": "120B-parameter open hybrid MoE model, activating just 12B parameters. Built on hybrid Mamba-Transformer architecture for complex multi-agent applications.", "size_gb": None, "category": "reasoning", "provider": "openrouter", "source": "online", "hf_id": "nvidia/nemotron-3-super-120b-a12b", "rank": 8, "good_at": ["agentic workflows", "multi-agent"], "context_length": 262144},
-    {"name": "thinkingmachines/inkling-small:free", "desc": "Open-weight multimodal MoE model with 12B active parameters out of 276B total. Positioned as the smaller, more efficient member of the Inkling family.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "thinkingmachines/inkling-small", "rank": 9, "good_at": ["multimodal", "general-purpose"], "context_length": 1048576},
-    {"name": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "desc": "30B-A3B open multimodal model designed as perception and context sub-agent in enterprise agent systems. Accepts text, image, video, and audio.", "size_gb": None, "category": "vision", "provider": "openrouter", "source": "online", "hf_id": "nvidia/nemotron-3-nano-omni-30b-a3b", "rank": 10, "good_at": ["agentic workflows", "multimodal/vision", "enterprise"], "context_length": 256000},
-    {"name": "nvidia/nemotron-3-ultra-550b-a55b:free", "desc": "Open frontier-reasoning and orchestration model with 55B active parameters out of 550B total. Hybrid Transformer-Mamba MoE architecture.", "size_gb": None, "category": "reasoning", "provider": "openrouter", "source": "online", "hf_id": "nvidia/nemotron-3-ultra-550b-a55b", "rank": 11, "good_at": ["reasoning", "frontier tasks"], "context_length": 1000000},
-    {"name": "liquid/lfm-2.5-2.6b:free", "desc": "Compact reasoning model from Liquid AI. Suited for agent workflows, data extraction, RAG, and long-context processing.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "liquid/lfm-2.5-2.6b", "rank": 12, "good_at": ["agentic workflows", "data extraction", "RAG"], "context_length": 65536},
-    {"name": "nex-agi/nex-n2.5-mini:free", "desc": "Agentic model built to turn goals into working, verified outcomes. Core strength is agentic coding within a visual feedback loop.", "size_gb": None, "category": "coding", "provider": "openrouter", "source": "online", "hf_id": "nex-agi/nex-n2.5-mini", "rank": 13, "good_at": ["coding", "agentic workflows", "visual feedback"], "context_length": 262144},
-    {"name": "nex-agi/nex-n2.5-pro:free", "desc": "Agentic model built to turn goals into working, verified outcomes. Core strength is agentic coding within a visual feedback loop.", "size_gb": None, "category": "coding", "provider": "openrouter", "source": "online", "hf_id": "nex-agi/nex-n2.5-pro", "rank": 14, "good_at": ["coding", "agentic workflows", "visual feedback"], "context_length": 262144},
-    {"name": "inclusionai/ling-3.0-flash-vl:free", "desc": "Ling 3.0 Flash VL builds on Ling 3.0 Flash (124B total / 5.5B active MoE), strengthening language capabilities with native visual perception.", "size_gb": None, "category": "vision", "provider": "openrouter", "source": "online", "hf_id": "inclusionai/ling-3.0-flash-vl", "rank": 15, "good_at": ["general use", "multimodal", "vision"], "context_length": 262144},
-    {"name": "inclusionai/ling-3.0-flash-fin:free", "desc": "Finance-focused MoE model from InclusionAI built on Ling 3.0 Flash. Designed for real-world investment analysis and financial tasks.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "inclusionai/ling-3.0-flash-fin", "rank": 16, "good_at": ["finance", "investment analysis"], "context_length": 262144},
-    {"name": "inclusionai/ling-3.0-flash-sante:free", "desc": "Health and medicine-focused MoE model from InclusionAI built on Ling 3.0 Flash. Designed for medical and health analysis tasks.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "inclusionai/ling-3.0-flash-sante", "rank": 17, "good_at": ["health", "medicine", "medical analysis"], "context_length": 262144},
-    {"name": "dots-studio/dots-3-note-preview:free", "desc": "Open-weight MoE model from Dots Studio with 16B active parameters out of 280B total. Lightest model in the Dots 3 family.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "dots-studio/dots-3-note-preview", "rank": 18, "good_at": ["general use", "long-context"], "context_length": 512000},
-    {"name": "stealth/union-alpha", "desc": "Multimodal model built for research, coding, and agentic workflows, delivering frontier-level performance across general-purpose tasks.", "size_gb": None, "category": "coding", "provider": "openrouter", "source": "online", "hf_id": "stealth/union-alpha", "rank": 19, "good_at": ["coding", "research", "agentic workflows", "multimodal"], "context_length": 262144},
-    {"name": "google/gemma-4-26b-a4b-it:free", "desc": "MoE model from Google DeepMind. Despite 25.2B total parameters, only 3.8B activate per token — delivering near-31B quality at half the compute.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "google/gemma-4-26b-a4b-it", "rank": 20, "good_at": ["general use", "reasoning"], "context_length": 262144},
-    {"name": "google/gemma-4-31b-it:free", "desc": "30.7B dense multimodal model from Google DeepMind supporting text and image input with text output. Features 256K context window and configurable thinking.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "google/gemma-4-31b-it", "rank": 21, "good_at": ["reasoning", "multimodal", "vision"], "context_length": 262144},
-    {"name": "google/lyria-3-pro-preview", "desc": "Full-length song generation model from Google's Lyria family. Generates high-quality 48kHz audio. Per-song pricing applies.", "size_gb": None, "category": "audio", "provider": "openrouter", "source": "online", "hf_id": "google/lyria-3-pro-preview", "rank": 22, "good_at": ["audio/music generation"], "context_length": 1048576},
-    {"name": "google/lyria-3-clip-preview", "desc": "30-second music clip generation from Google's Lyria family. Generates high-quality 48kHz audio clips. Per-clip pricing applies.", "size_gb": None, "category": "audio", "provider": "openrouter", "source": "online", "hf_id": "google/lyria-3-clip-preview", "rank": 23, "good_at": ["audio/music generation"], "context_length": 1048576},
-    {"name": "nvidia/nemotron-3.5-content-safety:free", "desc": "Compact 4B-parameter multimodal guardrail model from NVIDIA, fine-tuned from Google Gemma-3-4B. Moderates inputs and responses for LLMs and VLMs.", "size_gb": None, "category": "general", "provider": "openrouter", "source": "online", "hf_id": "nvidia/nemotron-3.5-content-safety", "rank": 24, "good_at": ["content safety", "moderation", "multimodal"], "context_length": 128000}
 ]
 
 @router.get("/api/models/catalog")
@@ -684,7 +662,8 @@ async def list_api_keys():
     values themselves, so this is safe to call from the frontend freely."""
     keys = core._load_api_keys()
     return {
-        provider: {"label": meta["label"], "configured": bool(keys.get(provider))}
+        provider: {"label": meta["label"], "configured": bool(keys.get(provider)),
+                   "key_url": meta.get("key_url"), "sign_in": provider == "openrouter"}
         for provider, meta in cloud.CLOUD_PROVIDERS.items()
     }
 
@@ -705,6 +684,71 @@ async def set_api_key(req: ApiKeyRequest):
         keys.pop(req.provider, None)
     core._save_api_keys(keys)
     return {"ok": True}
+
+# Sign-ins under way: state -> (verifier, page to return to, time)
+_openrouter_sign_ins: dict[str, tuple[str, str, float]] = {}
+
+
+@router.get("/api/oauth/openrouter/login")
+async def openrouter_login(request: Request):
+    """Sends the user to OpenRouter, which hands back a key of their own
+    account (https://openrouter.ai/docs/guides/overview/auth/oauth)."""
+    for old in [s for s, (_, _, started) in _openrouter_sign_ins.items() if time.time() - started > 600]:
+        del _openrouter_sign_ins[old]
+    state, verifier = secrets.token_urlsafe(24), secrets.token_urlsafe(48)
+    _openrouter_sign_ins[state] = (verifier, f"{request.url.scheme}://{request.url.netloc}/", time.time())
+    # OpenRouter takes any port, but only on a machine called localhost.
+    host = re.sub(r"^(127\.0\.0\.1|\[::1\])", "localhost", request.url.netloc)
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return RedirectResponse("https://openrouter.ai/auth?" + str(httpx.QueryParams({
+        "callback_url": f"{request.url.scheme}://{host}/api/oauth/openrouter/callback",
+        "code_challenge": challenge, "code_challenge_method": "S256", "state": state, "key_label": "AI Copper Maker"})))
+
+
+@router.get("/api/oauth/openrouter/callback")
+async def openrouter_callback(code: str = "", state: str = ""):
+    verifier, back, started = _openrouter_sign_ins.pop(state, ("", "/", 0))
+    if not verifier or time.time() - started > 600:
+        # also how a refusal arrives: OpenRouter sends no state with it
+        return RedirectResponse("/?openrouter=cancelled")
+    try:
+        async with http_client(timeout=30) as client:
+            r = await client.post(f"{cloud.OPENAI_COMPATIBLE_BASE_URLS['openrouter']}/auth/keys",
+                                  json={"code": code, "code_verifier": verifier, "code_challenge_method": "S256"})
+        key = r.json().get("key") if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        key = None
+    if not key:
+        return RedirectResponse(f"{back}?openrouter=failed")
+    core._save_api_keys({**core._stored_api_keys(), "openrouter": key})
+    return RedirectResponse(f"{back}?openrouter=connected")
+
+
+_free_models: tuple[float, list] = (0, [])
+
+
+@router.get("/api/models/free")
+async def list_free_models():
+    """The models OpenRouter lets anyone with an account use for nothing, as of
+    this hour. They change every few weeks, so none are written down here."""
+    global _free_models
+    if time.time() - _free_models[0] > 3600:
+        found = [
+            {"name": f"openrouter/{m['id']}", "label": m.get("name", m["id"]).replace(" (free)", ""),
+             "desc": (m.get("description") or "").split("\n")[0][:240], "context": m.get("context_length"),
+             "tools": "tools" in (m.get("supported_parameters") or [])}
+            for m in await cloud._fetch_openrouter_models()
+            if all(float((m.get("pricing") or {}).get(part) or 0) == 0 for part in ("prompt", "completion", "request"))
+            and (m.get("pricing") or {}).get("prompt") is not None
+            and "text" in ((m.get("architecture") or {}).get("output_modalities") or ["text"])
+            and not m["id"].startswith("~")  # a second name for a model that is listed anyway
+        ]
+        # the one that picks a free model by itself first, then those that can use tools
+        found.sort(key=lambda m: (m["name"] != "openrouter/openrouter/free", not m["tools"]))
+        # without an answer, keep the last list and ask again in a minute
+        _free_models = (time.time(), found) if found else (time.time() - 3540, _free_models[1])
+    return {"models": _free_models[1]}
+
 
 class ExpoTokenRequest(BaseModel):
     token: str

@@ -122,6 +122,7 @@ async function compactCurrentConversation() {
   if (!conv) return;
   const model = document.getElementById('model-select').value;
   if (!model) { alert('Select a model first'); return; }
+  if (!modelReady(model)) return;
   const history = ensureAgentHistory(conv);
   if (history.length < 8) { showToast('Not enough conversation to compact yet.'); return; }
   if (activeStreams.has(conv.id)) { showToast('Wait for the current response to finish first.'); return; }

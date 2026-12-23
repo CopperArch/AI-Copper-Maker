@@ -170,6 +170,7 @@ function showApkScanResults(results) {
 async function analyzeApp() {
   const model = document.getElementById('model-select').value;
   if (!model) { alert('Select a model first'); return; }
+  if (!modelReady(model)) return;
 
   const name = document.getElementById('an-name').value.trim();
   if (!name) { alert('Enter an app name'); return; }
@@ -416,6 +417,7 @@ async function checkProject(model, name, platform, content) {
 async function generateProject() {
   const model = document.getElementById('model-select').value;
   if (!model) { alert('Select a model first'); return; }
+  if (!modelReady(model)) return;
   const name = document.getElementById('gen-name').value.trim();
   if (!name) { alert('Enter an app name'); return; }
 

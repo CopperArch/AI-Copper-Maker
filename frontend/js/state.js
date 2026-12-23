@@ -62,6 +62,7 @@ You write clean, production-ready code. When asked to build an app:
 document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('system-prompt').value = DEFAULT_SYSTEM;
   checkStatus();
+  Promise.all([loadProviders(), loadFreeModels()]).then(() => { finishSignIn(); loadModels(); });
   await loadConversations();
   loadSaveDirConfig();
   loadCatalog();
@@ -81,6 +82,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   setInterval(checkForUpdate, 30 * 60 * 1000);
   document.getElementById('model-select').addEventListener('change', e => {
     localStorage.setItem('selectedModel', e.target.value);
+    modelReady(e.target.value);
     keepModelLoaded(e.target.value);
     checkModelFit(e.target.value);
     checkModelUpdates(e.target.value);

@@ -1,6 +1,8 @@
 """Regression tests: each one reproduces a bug that shipped at some point."""
 import asyncio
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -353,6 +355,66 @@ class SignInTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         asyncio.run(cloud._test_cloud_key("opencodezen", "k"))
+
+    def test_openrouter_sign_in_saves_a_key_of_the_users_account(self):
+        exchanges = []
+
+        def openrouter(request):
+            exchanges.append(json.loads(request.content))
+            return httpx.Response(200 if exchanges[-1]["code"] == "good" else 403, json={"key": "sk-or-secret"})
+
+        def fake_client(**_):
+            return httpx.AsyncClient(transport=httpx.MockTransport(openrouter))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, "API_KEYS_FILE", Path(tmp) / "k.json"), \
+                patch.object(model_library, "http_client", fake_client):
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081", follow_redirects=False)
+            core._save_api_keys({"groq": "kept"})
+
+            def begin():
+                url = urlsplit(client.get("/api/oauth/openrouter/login").headers["location"])
+                self.assertEqual((url.scheme, url.netloc, url.path), ("https", "openrouter.ai", "/auth"))
+                return {name: value[0] for name, value in parse_qs(url.query).items()}
+
+            def finish(**query):
+                return client.get("/api/oauth/openrouter/callback", params=query).headers["location"]
+
+            asked = begin()
+            self.assertEqual(asked["callback_url"], "http://localhost:8081/api/oauth/openrouter/callback")
+            self.assertEqual(finish(code="good", state="made up"), "/?openrouter=cancelled")
+            self.assertEqual(finish(), "/?openrouter=cancelled")
+            self.assertEqual(exchanges, [])
+            self.assertEqual(finish(code="good", state=asked["state"]), "http://127.0.0.1:8081/?openrouter=connected")
+            digest = hashlib.sha256(exchanges[0]["code_verifier"].encode()).digest()
+            self.assertEqual(asked["code_challenge"], base64.urlsafe_b64encode(digest).decode().rstrip("="))
+            self.assertEqual(core._stored_api_keys(), {"groq": "kept", "openrouter": "sk-or-secret"})
+            # a state works once
+            self.assertEqual(finish(code="good", state=asked["state"]), "/?openrouter=cancelled")
+            self.assertEqual(finish(code="bad", state=begin()["state"]), "http://127.0.0.1:8081/?openrouter=failed")
+            keys = client.get("/api/keys")
+            self.assertNotIn("sk-or-secret", keys.text)
+            self.assertTrue(keys.json()["openrouter"]["configured"])
+
+    def test_every_provider_has_a_page_to_get_a_key(self):
+        for name, provider in cloud.CLOUD_PROVIDERS.items():
+            self.assertRegex(provider.get("key_url") or "", r"^https://", name)
+
+    def test_free_models_are_those_that_cost_nothing_and_answer_in_text(self):
+        def model(name, price="0", out=("text",), tools=False):
+            return {"id": name, "name": f"{name} (free)", "pricing": {"prompt": price, "completion": price},
+                    "architecture": {"output_modalities": list(out)}, "supported_parameters": ["tools"] if tools else []}
+
+        listed = AsyncMock(return_value=[model("a/plain:free"), model("b/paid", "0.001"), model("c/tools:free", tools=True),
+                                         model("d/music:free", out=("audio",)), model("openrouter/auto", "-1"),
+                                         model("openrouter/free", tools=True)])
+        with patch.object(cloud, "_fetch_openrouter_models", listed), patch.object(model_library, "_free_models", (0, [])):
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081")
+            found = [client.get("/api/models/free").json()["models"] for _ in range(2)]
+        self.assertEqual([m["name"] for m in found[0]],
+                         ["openrouter/openrouter/free", "openrouter/c/tools:free", "openrouter/a/plain:free"])
+        self.assertEqual(found[0][2]["label"], "a/plain:free")
+        self.assertEqual(found[0], found[1])
+        listed.assert_awaited_once()
 
     def test_google_sign_in_imports_mail_and_calendar(self):
         seen = []
