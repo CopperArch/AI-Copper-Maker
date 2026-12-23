@@ -11,7 +11,8 @@ import json
 import unittest
 from unittest.mock import patch
 
-import main
+import cloud
+import httpx
 
 
 def _sse(events):
@@ -56,12 +57,12 @@ def _run_stream(events):
 
     async def collect():
         return [
-            e async for e in main._stream_openai_compatible_chat(
+            e async for e in cloud._stream_openai_compatible_chat(
                 "http://x", "m", [{"role": "user", "content": "hi"}]
             )
         ]
 
-    with patch.object(main.httpx, "AsyncClient", _FakeClient):
+    with patch.object(httpx, "AsyncClient", _FakeClient):
         return asyncio.run(collect())
 
 
@@ -135,10 +136,10 @@ class StreamToolCallTests(unittest.TestCase):
 
         async def collect():
             return [
-                e async for e in main._stream_openai_compatible_chat("http://x", "m", [])
+                e async for e in cloud._stream_openai_compatible_chat("http://x", "m", [])
             ]
 
-        with patch.object(main.httpx, "AsyncClient", fake):
+        with patch.object(httpx, "AsyncClient", fake):
             ev = asyncio.run(collect())
         self.assertEqual([e["type"] for e in ev], ["token"])
 
@@ -160,7 +161,7 @@ class StreamToolCallTests(unittest.TestCase):
 
     def test_timeout_parameter_defaults_to_six_hundred(self):
         import inspect
-        sig = inspect.signature(main._stream_openai_compatible_chat)
+        sig = inspect.signature(cloud._stream_openai_compatible_chat)
         # The old hardcoded 120 s httpx read timeout killed local-model
         # turns whose prefill took longer than 120 s (the first streamed
         # byte only arrives after the whole prompt is prefilled).
@@ -176,10 +177,10 @@ class StreamToolCallTests(unittest.TestCase):
         _FakeClient.sse = _sse([{"choices": [{"delta": {"content": "ok"}}]}])
 
         async def collect():
-            return [e async for e in main._stream_openai_compatible_chat(
+            return [e async for e in cloud._stream_openai_compatible_chat(
                 "http://x", "m", [{"role": "user", "content": "hi"}], timeout=777)]
 
-        with patch.object(main.httpx, "AsyncClient", _Capture):
+        with patch.object(httpx, "AsyncClient", _Capture):
             events = asyncio.run(collect())
         self.assertEqual(captured.get("timeout"), 777)
         self.assertEqual([e["content"] for e in events if e["type"] == "token"], ["ok"])
@@ -196,9 +197,9 @@ class StreamToolCallTests(unittest.TestCase):
         ])
 
         async def collect():
-            return [e async for e in main._stream_openai_compatible_chat("http://x", "m", [])]
+            return [e async for e in cloud._stream_openai_compatible_chat("http://x", "m", [])]
 
-        with patch.object(main.httpx, "AsyncClient", _FakeClient):
+        with patch.object(httpx, "AsyncClient", _FakeClient):
             with self.assertRaises(RuntimeError) as ctx:
                 asyncio.run(collect())
         self.assertIn("exceeds the available context size", str(ctx.exception))
@@ -215,11 +216,11 @@ class StreamChatNdjsonLocalTests(unittest.TestCase):
 
         async def run():
             return [line async for line in
-                    main._stream_chat_ndjson("llama-cpp/model",
+                    cloud._stream_chat_ndjson("llama-cpp/model",
                                              [{"role": "user", "content": "hi"}],
                                              timeout=60)]
 
-        with patch.object(main.httpx, "AsyncClient", _FakeClient):
+        with patch.object(httpx, "AsyncClient", _FakeClient):
             return [json.loads(l) for l in asyncio.run(run())]
 
     def test_streams_token_chunks_then_empty_done(self):
@@ -247,11 +248,11 @@ class StreamChatNdjsonLocalTests(unittest.TestCase):
 
         async def run():
             return [line async for line in
-                    main._stream_chat_ndjson("llama-cpp/model",
+                    cloud._stream_chat_ndjson("llama-cpp/model",
                                              [{"role": "user", "content": "hi"}],
                                              timeout=555)]
 
-        with patch.object(main, "_stream_openai_compatible_chat", fake_chat):
+        with patch.object(cloud, "_stream_openai_compatible_chat", fake_chat):
             lines = [json.loads(l) for l in asyncio.run(run())]
         self.assertEqual(captured.get("timeout"), 555)
         self.assertEqual(lines[0]["message"]["content"], "ok")

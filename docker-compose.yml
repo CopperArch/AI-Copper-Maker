@@ -1,5 +1,3 @@
-version: "3.8"
-
 services:
   ai-coppermaker:
     build: .
@@ -18,10 +16,10 @@ services:
       # AirLLM streamed-layer inference server (setup/airllm-linux.sh) — the
       # container only reaches it; it never starts one itself.
       - AIRLLM_HOST=http://localhost:8082
-      - HOME=/home/nobara-user
+      - HOME=${HOME}
       - PYTHONUNBUFFERED=1
     volumes:
       # Live source: backend + frontend edits appear without a rebuild (the
       # image only provides the Python packages). State stays on the host too.
-      - /home/nobara-user/AI-Copper-Maker:/app
-      - /home/nobara-user/.config/ai-copper-maker:/home/nobara-user/.config/ai-copper-maker
+      - .:/app
+      - ${HOME}/.config/ai-copper-maker:${HOME}/.config/ai-copper-maker

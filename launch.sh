@@ -30,7 +30,8 @@ fi
 [[ "$SAFE_MODE" == "1" ]] && export OLLAMA_NUM_GPU=0
 export OLLAMA_MAX_LOADED_MODELS=1
 export OLLAMA_NUM_PARALLEL=1
-export OLLAMA_KEEP_ALIVE=0
+# Ollama's own default. At 0 the model is loaded again for every message.
+export OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-5m}"
 
 # If Ollama is already running, only restart it when we need CPU-only mode
 # and it isn't currently in that mode — otherwise leave a working instance alone.
@@ -62,6 +63,10 @@ pkill -f "uvicorn main:app" 2>/dev/null && sleep 1
 
 # Activate Python venv and start backend
 cd "$SCRIPT_DIR/backend"
+if [[ ! -x venv/bin/uvicorn ]]; then
+    echo "The Python environment is missing — run ./install.sh first." >&2
+    exit 1
+fi
 source venv/bin/activate
 echo "Starting AI Copper Maker backend on http://localhost:8081"
 # Bound to localhost only — this app has no login/auth of its own, and it
@@ -75,15 +80,19 @@ echo "Starting AI Copper Maker backend on http://localhost:8081"
 uvicorn main:app --host 127.0.0.1 --port 8081 &
 BACKEND_PID=$!
 
-# Wait for backend to start then open browser
-sleep 2
+# Open the browser as soon as the backend answers
+for _ in $(seq 60); do
+    python -c 'import socket; socket.create_connection(("127.0.0.1", 8081), 1)' 2>/dev/null && break
+    kill -0 "$BACKEND_PID" 2>/dev/null || { echo "The backend stopped while starting; see the messages above." >&2; exit 1; }
+    sleep 0.25
+done
 if command -v xdg-open &>/dev/null; then
     xdg-open http://localhost:8081
 fi
 
 echo ""
 echo "╔══════════════════════════════════════════════════════╗"
-echo "║  AI Copper Maker — Uncensored Edition REV 1.1        ║"
+echo "║  AI Copper Maker — Uncensored Edition                ║"
 echo "║  Running at http://localhost:8081                    ║"
 echo "║  Chat · Agent · Email · Calendar · Skills · Routines ║"
 echo "║  Search (web + semantic) · Files · Code Run · Backup ║"

@@ -14,7 +14,21 @@ from unittest.mock import AsyncMock, patch
 import backend_config
 import db
 import http_util
+import agent
+import agent_tools
+import calendars
+import cloud
+import code_runner
+import core
+import file_history
+import files_api
+import lsp
+import mail
 import main
+import model_library
+import routines
+import skills
+import subprocess
 import storage
 from fastapi.testclient import TestClient
 
@@ -113,7 +127,7 @@ class ConversationTests(TempDbCase):
             yield {"type": "tool_result", "name": "t", "result": "r"}
             yield {"type": "done", "content": "answer", "conversation": []}
 
-        with patch.object(main, "_agent_turns", turns):
+        with patch.object(agent, "_agent_turns", turns):
             self.client.post("/api/agent", json={"model": "m", "message": "question", "session_id": "s"})
         messages = self.client.get("/api/conversations").json()[0]["messages"]
         self.assertEqual([m["role"] for m in messages], ["user", "tool_call", "tool_result", "assistant"])
@@ -138,8 +152,8 @@ class ConversationTests(TempDbCase):
             prompts.append(messages[-1]["content"])
             return "short"
 
-        with patch.object(main, "_llm_complete", complete):
-            result = asyncio.run(main._summarize("s", [{"role": "user", "content": "purple elephant"}], "m"))
+        with patch.object(cloud, "_llm_complete", complete):
+            result = asyncio.run(agent._summarize("s", [{"role": "user", "content": "purple elephant"}], "m"))
         self.assertEqual(result, "short")
         self.assertIn("purple elephant", prompts[0])
 
@@ -149,23 +163,23 @@ class StreamingTests(unittest.TestCase):
         body = b"".join(b"data: " + json.dumps({"choices": [{"delta": {"content": t}}]}, ensure_ascii=False).encode() + b"\n\n"
                         for t in ("Hello ", "wörld ", "👋"))
         with FakeServer(split(body, 20, body.index("ö".encode()) + 1, len(body) - 12)) as server:
-            events = asyncio.run(collect(main._stream_openai_compatible_chat(server.url, "m", [])))
+            events = asyncio.run(collect(cloud._stream_openai_compatible_chat(server.url, "m", [])))
         self.assertEqual("".join(e["content"] for e in events if e["type"] == "token"), "Hello wörld 👋")
 
     def test_openai_stream_reports_http_errors(self):
         with FakeServer([b'{"error": {"message": "model not loaded"}}'], status=404) as server:
             with self.assertRaisesRegex(Exception, "model not loaded"):
-                asyncio.run(collect(main._stream_openai_compatible_chat(server.url, "m", [])))
+                asyncio.run(collect(cloud._stream_openai_compatible_chat(server.url, "m", [])))
 
     def _agent(self, chunks, status=200, tool=None):
         async def fake_tool(name, args, **kwargs):
             (tool if tool is not None else []).append((name, args))
             return "ok"
 
-        with FakeServer(chunks, status) as server, patch.object(main, "OLLAMA", server.url), \
-                patch.object(main, "execute_tool_dispatch", fake_tool):
+        with FakeServer(chunks, status) as server, patch.object(core, "OLLAMA", server.url), \
+                patch.object(agent, "execute_tool_dispatch", fake_tool):
             return asyncio.run(collect(
-                main._agent_turns("m", [{"role": "user", "content": "hi"}], max_turns=1), None))
+                agent._agent_turns("m", [{"role": "user", "content": "hi"}], max_turns=1), None))
 
     def test_ollama_stream_survives_lines_split_between_reads(self):
         body = (json.dumps({"message": {"content": "Hellö "}}, ensure_ascii=False) + "\n"
@@ -189,9 +203,9 @@ class StreamingTests(unittest.TestCase):
 class CodeRunnerTests(unittest.TestCase):
     def run_python(self, code, timeout=10):
         started = time.monotonic()
-        with patch.object(main, "_PYTHON_CMD_CACHE", sys.executable):
+        with patch.object(code_runner, "_PYTHON_CMD_CACHE", sys.executable):
             events = asyncio.run(asyncio.wait_for(
-                collect(main._execute_code_stream("python", code, timeout=timeout)), 20))
+                collect(code_runner._execute_code_stream("python", code, timeout=timeout)), 20))
         return events, time.monotonic() - started
 
     def text(self, events, kind="stdout"):
@@ -222,14 +236,14 @@ class FileToolTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
-        for name, value in (("BASE_PROJECTS", str(self.home)), ("_humanize_enabled", lambda: False),
-                            ("_wide_scan_roots", lambda: [self.home])):
-            patcher = patch.object(main, name, value)
+        for module, name, value in ((files_api, "BASE_PROJECTS", str(self.home)), (skills, "_humanize_enabled", lambda: False),
+                            (files_api, "_wide_scan_roots", lambda: [self.home])):
+            patcher = patch.object(module, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def tool(self, name, **args):
-        return asyncio.run(main.execute_tool(name, args))
+        return asyncio.run(agent_tools.execute_tool(name, args))
 
     def test_write_file_is_utf8_with_plain_newlines(self):
         self.tool("write_file", path="a.py", content="x = '→ 👋'\ny = 1\n")
@@ -261,13 +275,13 @@ class FileToolTests(unittest.TestCase):
 
         async def scenario():
             worst, last = 0.0, time.monotonic()
-            task = asyncio.create_task(main.execute_tool("find_file", {"name": "zzz"}))
+            task = asyncio.create_task(agent_tools.execute_tool("find_file", {"name": "zzz"}))
             while not task.done():
                 await asyncio.sleep(0.01)
                 worst, last = max(worst, time.monotonic() - last), time.monotonic()
             return worst
 
-        with patch.object(main, "_safe_rglob", slow_walk):
+        with patch.object(files_api, "_safe_rglob", slow_walk):
             self.assertLess(asyncio.run(scenario()), 0.4)
 
 
@@ -331,26 +345,26 @@ class MailTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_listing_returns_real_uids_without_marking_mail_read(self):
-        messages = main._imap_fetch(self.ACCOUNT, "INBOX", 1)
+        messages = mail._imap_fetch(self.ACCOUNT, "INBOX", 1)
         self.assertEqual([m["uid"] for m in messages], ["92"])
         fetches = " ".join(str(entry) for entry in self.log if "FETCH" in str(entry).upper())
         self.assertNotIn("RFC822", fetches)
         self.assertIn("BODY.PEEK[]", fetches)
 
     def test_delete_and_mark_read_use_the_uid(self):
-        main._imap_delete(self.ACCOUNT, "INBOX", "92")
-        main._imap_mark_read(self.ACCOUNT, "INBOX", "92")
+        mail._imap_delete(self.ACCOUNT, "INBOX", "92")
+        mail._imap_mark_read(self.ACCOUNT, "INBOX", "92")
         self.assertFalse([entry for entry in self.log if entry[0] == "seq-store"], self.log)
         self.assertEqual(len([e for e in self.log if e[:3] == ("uid", "STORE", "92")]), 2)
 
     def test_folder_names_with_spaces_are_quoted(self):
-        main._imap_fetch(self.ACCOUNT, "[Gmail]/All Mail", 1)
+        mail._imap_fetch(self.ACCOUNT, "[Gmail]/All Mail", 1)
         self.assertIn(("select", '"[Gmail]/All Mail"'), self.log)
 
     def test_autoconfig_reads_ssl_from_the_outgoing_server(self):
         xml = """<c><incomingServer type="imap"><hostname>i</hostname><port>993</port><socketType>SSL</socketType></incomingServer>
                  <outgoingServer type="smtp"><hostname>o</hostname><port>587</port><socketType>STARTTLS</socketType></outgoingServer></c>"""
-        self.assertFalse(main._parse_autoconfig_xml(xml)["smtp_ssl"])
+        self.assertFalse(mail._parse_autoconfig_xml(xml)["smtp_ssl"])
 
 
 class SafetyTests(TempDbCase):
@@ -365,7 +379,7 @@ class SafetyTests(TempDbCase):
         models = self.dir / ".lmstudio" / "models"
         (models / "a").mkdir(parents=True)
         with patch.object(Path, "home", return_value=self.dir):
-            result = asyncio.run(main.delete_model(".", provider="lmstudio"))
+            result = asyncio.run(model_library.delete_model(".", provider="lmstudio"))
         self.assertFalse(result["success"])
         self.assertTrue((models / "a").exists())
 
@@ -375,9 +389,9 @@ class SafetyTests(TempDbCase):
         async def accept(provider, key):
             pass
 
-        with patch.object(main, "API_KEYS_FILE", keys_file), patch.object(main, "_test_cloud_key", accept), \
+        with patch.object(core, "API_KEYS_FILE", keys_file), patch.object(cloud, "_test_cloud_key", accept), \
                 patch.dict(os.environ, {"OPENAI_API_KEY": "from-env"}):
-            asyncio.run(main.set_api_key(main.ApiKeyRequest(provider="anthropic", key="typed")))
+            asyncio.run(model_library.set_api_key(model_library.ApiKeyRequest(provider="anthropic", key="typed")))
         self.assertEqual(json.loads(keys_file.read_text()), {"anthropic": "typed"})
 
     def test_backend_defaults_are_not_changed_by_loading(self):
@@ -389,15 +403,15 @@ class SafetyTests(TempDbCase):
 
     def test_routine_deleted_while_running_stays_deleted(self):
         path = self.dir / "routines.json"
-        main._save_json_list(path, [{"id": "r", "name": "n", "model": "m", "task": "t"}])
+        core._save_json_list(path, [{"id": "r", "name": "n", "model": "m", "task": "t"}])
 
         async def run(model, task):
-            main._save_json_list(path, [])
+            core._save_json_list(path, [])
             return {"success": True, "result": "", "tool_calls": []}
 
-        with patch.object(main, "ROUTINES_FILE", path), patch.object(main, "run_routine_task", run), \
-                patch.object(main, "_notify", lambda *a: None):
-            asyncio.run(main._execute_routine("r"))
+        with patch.object(routines, "ROUTINES_FILE", path), patch.object(routines, "run_routine_task", run), \
+                patch.object(core, "_notify", lambda *a: None):
+            asyncio.run(routines._execute_routine("r"))
         self.assertEqual(json.loads(path.read_text()), [])
 
     def test_backup_contains_the_chats(self):
@@ -418,8 +432,8 @@ class SafetyTests(TempDbCase):
         import io
         import zipfile
         accounts = self.dir / "email_accounts.json"
-        main._save_json_list(accounts, [{"id": "a", "email": "me@example.com", "app_password": "secret"}])
-        with patch.dict(main._ACCOUNT_FILES, {"email_accounts.json": accounts}):
+        core._save_json_list(accounts, [{"id": "a", "email": "me@example.com", "app_password": "secret"}])
+        with patch.dict(core._ACCOUNT_FILES, {"email_accounts.json": accounts}):
             backup = self.client.get("/api/backup/export").content
             self.assertNotIn(b"secret", b"".join(
                 zipfile.ZipFile(io.BytesIO(backup)).read(n) for n in ["email_accounts.json"]))
@@ -439,9 +453,9 @@ class SafetyTests(TempDbCase):
     def test_agent_cannot_kill_the_app_on_windows(self):
         for command in ("taskkill /F /IM python.exe", "Stop-Process -Name python", "pkill -f uvicorn",
                         f"taskkill /PID {os.getpid()} /F"):
-            self.assertTrue(main._would_kill_own_server(command), command)
+            self.assertTrue(agent_tools._would_kill_own_server(command), command)
         for command in ("taskkill /IM notepad.exe", "python build.py", "echo 8081"):
-            self.assertFalse(main._would_kill_own_server(command), command)
+            self.assertFalse(agent_tools._would_kill_own_server(command), command)
 
     def test_notification_text_never_reaches_the_script(self):
         calls = []
@@ -452,8 +466,8 @@ class SafetyTests(TempDbCase):
             done.set()
 
         nasty = "\u2019; Remove-Item x; \u2018"
-        with patch.dict(main.HOST_ENV, {"system": "Windows"}), patch.object(main.subprocess, "run", run):
-            main._notify(nasty, "body")
+        with patch.dict(core.HOST_ENV, {"system": "Windows"}), patch.object(subprocess, "run", run):
+            core._notify(nasty, "body")
             self.assertTrue(done.wait(5))
         self.assertNotIn("Remove-Item", " ".join(calls[0][0]))
         self.assertEqual(calls[0][1]["env"]["ACM_TITLE"], nasty)
@@ -467,9 +481,9 @@ class ProviderTests(unittest.TestCase):
         reply = json.dumps({"choices": [{"message": {"content": "hi"}}],
                             "usage": {"prompt_tokens": 1_000_000, "completion_tokens": 500_000}}).encode()
         with FakeServer([reply]) as server, \
-                patch.dict(main.OPENAI_COMPATIBLE_BASE_URLS, {"nanogpt": server.url}), \
-                patch.dict(main.GATEWAY_LIVE_PRICING_FETCHERS, {"nanogpt": prices}):
-            text, usage = asyncio.run(main._call_openai_compatible_cloud("nanogpt", "m", [], "", "key"))
+                patch.dict(cloud.OPENAI_COMPATIBLE_BASE_URLS, {"nanogpt": server.url}), \
+                patch.dict(cloud.GATEWAY_LIVE_PRICING_FETCHERS, {"nanogpt": prices}):
+            text, usage = asyncio.run(cloud._call_openai_compatible_cloud("nanogpt", "m", [], "", "key"))
         self.assertEqual((text, usage["cost"]), ("hi", 4.0))
 
     def test_server_addresses(self):
@@ -485,11 +499,11 @@ class ProviderTests(unittest.TestCase):
 
 class CalendarTests(unittest.TestCase):
     def test_all_day_events_end_the_day_after(self):
-        start, end = main._event_times({"start": "2026-05-01", "end": "2026-05-02", "all_day": True})
+        start, end = calendars._event_times({"start": "2026-05-01", "end": "2026-05-02", "all_day": True})
         self.assertEqual((str(start), str(end)), ("2026-05-01", "2026-05-03"))
 
     def test_an_event_never_ends_before_it_starts(self):
-        start, end = main._event_times({"start": "2026-05-01T10:00", "end": "2026-05-01T09:00"})
+        start, end = calendars._event_times({"start": "2026-05-01T10:00", "end": "2026-05-01T09:00"})
         self.assertEqual(start, end)
 
 
@@ -500,18 +514,18 @@ class AgentFileTests(TempDbCase):
         super().setUp()
         self.home = (self.dir / "home").resolve()
         self.home.mkdir()
-        for name, value in (("BASE_PROJECTS", str(self.home)), ("_humanize_enabled", lambda: False),
-                            ("_wide_scan_roots", lambda: [self.home]), ("_relevant_skills_hint", lambda text: ""),
-                            ("_lsp_feedback_for_path", AsyncMock(return_value="")),
-                            ("_auto_distill_skill", AsyncMock())):
-            patcher = patch.object(main, name, value)
+        for module, name, value in ((files_api, "BASE_PROJECTS", str(self.home)), (skills, "_humanize_enabled", lambda: False),
+                            (files_api, "_wide_scan_roots", lambda: [self.home]), (skills, "_relevant_skills_hint", lambda text: ""),
+                            (lsp, "_lsp_feedback_for_path", AsyncMock(return_value="")),
+                            (agent, "_auto_distill_skill", AsyncMock())):
+            patcher = patch.object(module, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def ask(self, *calls, **request):
         """One request to the agent, whose model makes the given tool calls."""
         replies = ["```tool\n" + json.dumps({"name": n, "arguments": a}) + "\n```" for n, a in calls] + ["finished"]
-        with patch.object(main, "_call_cloud_model", AsyncMock(side_effect=[(r, None) for r in replies])) as model:
+        with patch.object(cloud, "_call_cloud_model", AsyncMock(side_effect=[(r, None) for r in replies])) as model:
             res = self.client.post("/api/agent", json={"model": "openai/x", "message": "go", "session_id": "s", **request})
         self.prompts = [(c.args[2], c.args[1]) for c in model.call_args_list]
         return [json.loads(line) for line in res.text.splitlines()]
@@ -556,7 +570,7 @@ class AgentFileTests(TempDbCase):
         self.assertEqual(self.step("redo").status_code, 404)
 
     def test_large_files_are_reported_not_damaged(self):
-        with patch.object(main.file_history, "MAX_BYTES", 10):
+        with patch.object(file_history, "MAX_BYTES", 10):
             self.ask(("write_file", {"path": "a.txt", "content": "x" * 50}))
         self.assertIn("too large", self.step("undo").json()["skipped"][0]["reason"])
         self.assertEqual(self.text("a.txt"), b"x" * 50)

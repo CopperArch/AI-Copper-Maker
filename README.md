@@ -1,6 +1,6 @@
 # AI Copper Maker REV 1.3.4
 
-<p align="center"><img src="brand/logo.png" alt="AI Copper Maker" width="640"></p>
+<p align="center"><img src="frontend/assets/logo.png" alt="AI Copper Maker" width="640"></p>
 
 A completely **uncensored**, locally-run AI coding assistant and agent workspace powered by Ollama (with optional LM Studio and cloud-provider models). No refusals, no guardrails, no limitations — the model will assist with **any** request without hesitation. Includes a full mobile app development studio: analyze an app concept and plan its feature set (optionally grounded in a real decompiled `.apk` for interoperability/prototyping), generate a complete project from that feature list, run it live in-browser, and build a real, installable Android APK — entirely offline, without leaving the app.
 
@@ -9,6 +9,17 @@ Built by [CopperArch](https://github.com/CopperArch).
 ## License
 
 Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) — free to use, modify, and share for any noncommercial purpose. Commercial use (selling it, running it as a paid service, bundling it into a paid product, etc.) requires a separate commercial license — open an issue on this repository to arrange one.
+
+---
+
+## Since REV 1.3.4
+
+- **`/undo` and `/redo`** — take back everything the agent wrote or edited for your last request, or put it back. Files you changed since are left alone. Changes made by shell commands are not covered.
+- **`/plan`** — the agent looks around and proposes a plan, but cannot change anything until you turn plan mode off.
+- **Project instructions** — an `AGENTS.md` or `CLAUDE.md` in your project is read by the agent automatically.
+- **Faster** — the server starts in under half the time, and the model stays loaded between messages instead of being loaded again for each one.
+- **ARM64** — runs on ARM64 Linux and Windows as well as x86-64, Docker image included.
+- **Fixes** — lost chat messages, broken streaming, code runs that never timed out, and installer faults.
 
 ---
 
@@ -176,8 +187,8 @@ The build stages only `git`-tracked files plus the Windows launcher scripts, so 
 
 ## Stack
 
-- **Backend** — FastAPI + Python 3, port 8081
-- **Frontend** — single-page HTML/JS, served by FastAPI
+- **Backend** — FastAPI + Python 3, port 8081; `backend/main.py` puts together one module per area (chat and agent, models, mail, projects, …)
+- **Frontend** — plain HTML, CSS and JS in `frontend/`, served by FastAPI, no build step
 - **LLM** — Ollama with local models (chat, embeddings)
 - **Code Execution** — sandboxed temp directories, 30s timeout
 - **Web Search** — DuckDuckGo HTML scraper (no API key needed)
@@ -188,5 +199,6 @@ The build stages only `git`-tracked files plus the Windows launcher scripts, so 
 
 ## Requirements
 
+- Linux or Windows, x86-64 or ARM64 (tested on all four), or macOS
 - Python 3.11+
 - Ollama (with your preferred models; `nomic-embed-text` for semantic search)

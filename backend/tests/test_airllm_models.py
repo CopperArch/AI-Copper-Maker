@@ -1,10 +1,10 @@
 """Tests for the AirLLM model discovery/download layer.
 
 Covers, with all HTTP faked (no real 8082 port, no network):
-  * main.airllm_catalog() — curated catalog merged with the sidecar's
+  * model_library.airllm_catalog() — curated catalog merged with the sidecar's
     installed/loaded state, server-down tolerance, custom-model extras,
     live Hugging Face size vs fallback estimate;
-  * main.download_airllm_model() — disk pre-check (reject + proxy),
+  * model_library.download_airllm_model() — disk pre-check (reject + proxy),
     unknown-size skip, sidecar error passthrough, sidecar-down 502,
     already-installed no-op;
   * airllm_server._installed_models() — the HF cache scan (the
@@ -26,7 +26,10 @@ from queue import Empty
 from pathlib import Path
 from unittest.mock import patch
 
-import main
+import cloud
+import core
+import model_library
+from fastapi import HTTPException
 
 GB = 1024 ** 3
 
@@ -84,7 +87,7 @@ class _FakeClient:
 
 def _sidecar_factory(ok=True, installed=(), loaded_model=None, disk_free=None,
                      download=(200, None)):
-    """Factory for patch(main.httpx.AsyncClient) that answers the AirLLM
+    """Factory for patch(httpx.AsyncClient) that answers the AirLLM
     sidecar (health / installed / download) and fails everything else —
     including the Hugging Face size lookups, which forces the fallback
     estimate path."""
@@ -92,7 +95,7 @@ def _sidecar_factory(ok=True, installed=(), loaded_model=None, disk_free=None,
 
     def factory(**_kw):
         def router(method, url):
-            if url.startswith(main.AIRLLM):
+            if url.startswith(core.AIRLLM):
                 if url.endswith("/health"):
                     if not ok:
                         raise ConnectionError("sidecar down (test)")
@@ -117,19 +120,19 @@ def _sidecar_factory(ok=True, installed=(), loaded_model=None, disk_free=None,
 
 class AirLLMCatalogTests(unittest.TestCase):
     def setUp(self):
-        main._AIRLLM_SIZE_CACHE.clear()
+        model_library._AIRLLM_SIZE_CACHE.clear()
 
     def test_catalog_merges_installed_and_loaded(self):
         qwen = "Qwen/Qwen3-30B-A3B"
         factory = _sidecar_factory(installed=(qwen,), loaded_model=qwen,
                                    disk_free=200 * GB)
-        with patch("main.httpx.AsyncClient", factory):
-            data = asyncio.run(main.airllm_catalog())
+        with patch("httpx.AsyncClient", factory):
+            data = asyncio.run(model_library.airllm_catalog())
         self.assertTrue(data["server"]["ok"])
         self.assertEqual(data["server"]["disk_free_gb"], 200.0)
         models = {m["id"]: m for m in data["models"]}
         self.assertEqual(set(models),
-                         {e["id"] for e in main.AIRLLM_RECOMMENDED_MODELS})
+                         {e["id"] for e in model_library.AIRLLM_RECOMMENDED_MODELS})
         self.assertTrue(models[qwen]["installed"])
         self.assertTrue(models[qwen]["loaded"])
         llama = "meta-llama/Llama-3.1-8B-Instruct"
@@ -139,20 +142,20 @@ class AirLLMCatalogTests(unittest.TestCase):
         self.assertEqual(models[llama]["size_gb"], 17.0)
 
     def test_catalog_survives_sidecar_down(self):
-        with patch("main.httpx.AsyncClient", _sidecar_factory(ok=False)):
-            data = asyncio.run(main.airllm_catalog())
+        with patch("httpx.AsyncClient", _sidecar_factory(ok=False)):
+            data = asyncio.run(model_library.airllm_catalog())
         self.assertFalse(data["server"]["ok"])
         self.assertIsNone(data["server"]["disk_free_gb"])
-        self.assertEqual(len(data["models"]), len(main.AIRLLM_RECOMMENDED_MODELS))
+        self.assertEqual(len(data["models"]), len(model_library.AIRLLM_RECOMMENDED_MODELS))
         self.assertTrue(all(not m["installed"] for m in data["models"]))
         self.assertTrue(all(not m["loaded"] for m in data["models"]))
 
     def test_catalog_lists_custom_installed_models(self):
-        with patch("main.httpx.AsyncClient",
+        with patch("httpx.AsyncClient",
                    _sidecar_factory(installed=("myorg/my-custom-1B",))):
-            data = asyncio.run(main.airllm_catalog())
+            data = asyncio.run(model_library.airllm_catalog())
         models = {m["id"]: m for m in data["models"]}
-        self.assertEqual(len(data["models"]), len(main.AIRLLM_RECOMMENDED_MODELS) + 1)
+        self.assertEqual(len(data["models"]), len(model_library.AIRLLM_RECOMMENDED_MODELS) + 1)
         self.assertTrue(models["myorg/my-custom-1B"]["installed"])
         self.assertEqual(models["myorg/my-custom-1B"]["name"], "myorg/my-custom-1B")
 
@@ -162,7 +165,7 @@ class AirLLMCatalogTests(unittest.TestCase):
 
         def factory(**_kw):
             def router(method, url):
-                if url.startswith(main.AIRLLM):
+                if url.startswith(core.AIRLLM):
                     if url.endswith("/health"):
                         return _Resp(200, {"ok": True, "model": None,
                                            "loading": None, "error": None,
@@ -175,8 +178,8 @@ class AirLLMCatalogTests(unittest.TestCase):
                 raise ConnectionError("no fake route for " + url)
             return _FakeClient(router)
 
-        with patch("main.httpx.AsyncClient", factory):
-            data = asyncio.run(main.airllm_catalog())
+        with patch("httpx.AsyncClient", factory):
+            data = asyncio.run(model_library.airllm_catalog())
         entry = next(m for m in data["models"] if m["id"] == llama)
         self.assertEqual(entry["size_gb"], 16.5)
 
@@ -192,30 +195,30 @@ class AirLLMCatalogTests(unittest.TestCase):
                 raise ConnectionError("no fake route for " + url)
             return _FakeClient(router)
 
-        with patch("main.httpx.AsyncClient", factory):
-            first = asyncio.run(main._airllm_repo_size_bytes(llama))
-            second = asyncio.run(main._airllm_repo_size_bytes(llama))
+        with patch("httpx.AsyncClient", factory):
+            first = asyncio.run(model_library._airllm_repo_size_bytes(llama))
+            second = asyncio.run(model_library._airllm_repo_size_bytes(llama))
         self.assertEqual(first, second)
         self.assertEqual(len(lookups), 1)
 
 
 class AirLLMDownloadTests(unittest.TestCase):
     def setUp(self):
-        main._AIRLLM_SIZE_CACHE.clear()
+        model_library._AIRLLM_SIZE_CACHE.clear()
 
     def _run(self, model, **kw):
         factory = _sidecar_factory(**kw)
-        with patch("main.httpx.AsyncClient", factory):
-            result = asyncio.run(main.download_airllm_model(
-                main.AirLLMDownloadRequest(model=model)))
+        with patch("httpx.AsyncClient", factory):
+            result = asyncio.run(model_library.download_airllm_model(
+                model_library.AirLLMDownloadRequest(model=model)))
         return result, factory
 
     def test_rejects_when_disk_full_raises_400(self):
         factory = _sidecar_factory(disk_free=5 * GB)
-        with patch("main.httpx.AsyncClient", factory):
-            with self.assertRaises(main.HTTPException) as cm:
-                asyncio.run(main.download_airllm_model(
-                    main.AirLLMDownloadRequest(
+        with patch("httpx.AsyncClient", factory):
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(model_library.download_airllm_model(
+                    model_library.AirLLMDownloadRequest(
                         model="meta-llama/Llama-3.1-8B-Instruct")))
         self.assertEqual(cm.exception.status_code, 400)
         self.assertIn("Not enough disk space", str(cm.exception.detail))
@@ -227,7 +230,7 @@ class AirLLMDownloadTests(unittest.TestCase):
                                     disk_free=100 * GB)
         self.assertTrue(result.get("downloading"))
         self.assertTrue(any(
-            c == ("POST", main.AIRLLM + "/v1/airllm/download")
+            c == ("POST", core.AIRLLM + "/v1/airllm/download")
             for client in factory.clients for c in client.calls))
 
     def test_unknown_model_skips_precheck(self):
@@ -241,18 +244,18 @@ class AirLLMDownloadTests(unittest.TestCase):
         detail = "Repository 'nope/missing' not found"
         result_factory = _sidecar_factory(
             disk_free=100 * GB, download=(404, {"detail": detail}))
-        with patch("main.httpx.AsyncClient", result_factory):
-            with self.assertRaises(main.HTTPException) as cm:
-                asyncio.run(main.download_airllm_model(
-                    main.AirLLMDownloadRequest(model="nope/missing")))
+        with patch("httpx.AsyncClient", result_factory):
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(model_library.download_airllm_model(
+                    model_library.AirLLMDownloadRequest(model="nope/missing")))
         self.assertEqual(cm.exception.status_code, 404)
         self.assertEqual(str(cm.exception.detail), detail)
 
     def test_sidecar_down_raises_502(self):
-        with patch("main.httpx.AsyncClient", _sidecar_factory(ok=False)):
-            with self.assertRaises(main.HTTPException) as cm:
-                asyncio.run(main.download_airllm_model(
-                    main.AirLLMDownloadRequest(
+        with patch("httpx.AsyncClient", _sidecar_factory(ok=False)):
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(model_library.download_airllm_model(
+                    model_library.AirLLMDownloadRequest(
                         model="meta-llama/Llama-3.1-8B-Instruct")))
         self.assertEqual(cm.exception.status_code, 502)
         self.assertIn("setup/airllm-linux.sh", str(cm.exception.detail))
@@ -263,7 +266,7 @@ class AirLLMDownloadTests(unittest.TestCase):
                                     download=(200, payload))
         self.assertEqual(result, payload)
         self.assertTrue(any(
-            c == ("POST", main.AIRLLM + "/v1/airllm/download")
+            c == ("POST", core.AIRLLM + "/v1/airllm/download")
             for client in factory.clients for c in client.calls))
 
 
@@ -559,7 +562,7 @@ class _HealthSeqRouter:
         self.posts = 0
 
     def __call__(self, method, url):
-        if url.startswith(main.AIRLLM):
+        if url.startswith(core.AIRLLM):
             if url.endswith("/health"):
                 # Pop through the sequence; the last entry repeats once the
                 # sequence is exhausted (a still-busy sidecar).
@@ -593,10 +596,10 @@ class AirLLMAutoLoadTests(unittest.TestCase):
 
     def _run(self, health_seq, load_status=200, **patch_kwargs):
         router = _HealthSeqRouter(health_seq, load_status)
-        with patch("main.httpx.AsyncClient",
+        with patch("httpx.AsyncClient",
                    lambda **_kw: _FakeClient(router)), _fast_sleep(), \
-                patch("main._AIRLLM_LOAD_WAIT_SECONDS", patch_kwargs.pop("wait", 900)):
-            result = asyncio.run(main._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
+                patch("cloud._AIRLLM_LOAD_WAIT_SECONDS", patch_kwargs.pop("wait", 900)):
+            result = asyncio.run(cloud._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
         return router, result
 
     def test_already_loaded_no_load_call(self):
@@ -613,39 +616,39 @@ class AirLLMAutoLoadTests(unittest.TestCase):
 
     def test_existing_error_surfaces(self):
         router = _HealthSeqRouter([_h(error="OSError: disk full")])
-        with patch("main.httpx.AsyncClient",
+        with patch("httpx.AsyncClient",
                    lambda **_kw: _FakeClient(router)), _fast_sleep():
-            with self.assertRaises(main.HTTPException) as cm:
-                asyncio.run(main._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(cloud._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
         self.assertEqual(cm.exception.status_code, 500)
         self.assertIn("disk full", str(cm.exception.detail))
         self.assertEqual(router.posts, 0)
 
     def test_sidecar_down_raises_502_detail(self):
         router = _HealthSeqRouter([None])
-        with patch("main.httpx.AsyncClient",
+        with patch("httpx.AsyncClient",
                    lambda **_kw: _FakeClient(router)), _fast_sleep():
-            with self.assertRaises(main.HTTPException) as cm:
-                asyncio.run(main._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(cloud._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
         self.assertEqual(cm.exception.status_code, 502)
         self.assertIn("setup/airllm-linux.sh", str(cm.exception.detail))
 
     def test_forever_busy_times_out(self):
         router = _HealthSeqRouter([_h(loading="splitting Qwen/Qwen3-30B-A3B into per-layer shards")])
-        with patch("main.httpx.AsyncClient",
+        with patch("httpx.AsyncClient",
                    lambda **_kw: _FakeClient(router)), _fast_sleep(), \
-                patch("main._AIRLLM_LOAD_WAIT_SECONDS", 0):
-            with self.assertRaises(main.HTTPException) as cm:
-                asyncio.run(main._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
+                patch("cloud._AIRLLM_LOAD_WAIT_SECONDS", 0):
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(cloud._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
         self.assertEqual(cm.exception.status_code, 504)
         self.assertEqual(router.posts, 0)
 
     def test_load_endpoint_error_propagates(self):
         router = _HealthSeqRouter([_h()], load_status=503)
-        with patch("main.httpx.AsyncClient",
+        with patch("httpx.AsyncClient",
                    lambda **_kw: _FakeClient(router)), _fast_sleep():
-            with self.assertRaises(main.HTTPException) as cm:
-                asyncio.run(main._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(cloud._ensure_airllm_model_loaded("Qwen/Qwen3-30B-A3B"))
         self.assertEqual(cm.exception.status_code, 503)
         self.assertEqual(router.posts, 1)
 
@@ -661,23 +664,23 @@ class AirLLMRoutingGuards(unittest.TestCase):
         def factory(**_kw):
             def router(method, url):
                 calls.append((method, url))
-                if url == main.AIRLLM + "/health":
+                if url == core.AIRLLM + "/health":
                     return _Resp(200, {"ok": True,
                                        "model": "Qwen/Qwen3-30B-A3B",
                                        "loading": None, "error": None})
-                if url == main.AIRLLM + "/v1/chat/completions":
+                if url == core.AIRLLM + "/v1/chat/completions":
                     return _Resp(200, {"choices": [{"message": {"content": "pong"}}]})
                 raise ConnectionError("unexpected " + url)
             return _FakeClient(router)
 
-        with patch("main.httpx.AsyncClient", factory):
-            out = asyncio.run(main._llm_complete(
+        with patch("httpx.AsyncClient", factory):
+            out = asyncio.run(cloud._llm_complete(
                 "airllm/Qwen/Qwen3-30B-A3B",
                 [{"role": "user", "content": "ping"}]))
         self.assertEqual(out, "pong")
         self.assertEqual(calls, [
-            ("GET", main.AIRLLM + "/health"),
-            ("POST", main.AIRLLM + "/v1/chat/completions"),
+            ("GET", core.AIRLLM + "/health"),
+            ("POST", core.AIRLLM + "/v1/chat/completions"),
         ])
 
     def test_llm_complete_ensures_airllm_model_loaded(self):
@@ -691,19 +694,19 @@ class AirLLMRoutingGuards(unittest.TestCase):
 
         def factory(**_kw):
             def route(method, url):
-                if url == main.AIRLLM + "/v1/chat/completions":
+                if url == core.AIRLLM + "/v1/chat/completions":
                     chat_posted.append(url)
                     return _Resp(200, {"choices": [{"message": {"content": "pong"}}]})
                 return router(method, url)
             return _FakeClient(route)
 
-        with patch("main.httpx.AsyncClient", factory), _fast_sleep():
-            out = asyncio.run(main._llm_complete(
+        with patch("httpx.AsyncClient", factory), _fast_sleep():
+            out = asyncio.run(cloud._llm_complete(
                 "airllm/Qwen/Qwen3-30B-A3B",
                 [{"role": "user", "content": "ping"}]))
         self.assertEqual(out, "pong")
         self.assertEqual(router.posts, 1)
-        self.assertEqual(chat_posted, [main.AIRLLM + "/v1/chat/completions"])
+        self.assertEqual(chat_posted, [core.AIRLLM + "/v1/chat/completions"])
 
     def test_plain_namespaced_ollama_model_stays_on_ollama(self):
         calls = []
@@ -711,17 +714,17 @@ class AirLLMRoutingGuards(unittest.TestCase):
         def factory(**_kw):
             def router(method, url):
                 calls.append((method, url))
-                if url == main.OLLAMA + "/api/chat":
+                if url == core.OLLAMA + "/api/chat":
                     return _Resp(200, {"message": {"content": "ollama-pong"}})
                 raise ConnectionError("unexpected " + url)
             return _FakeClient(router)
 
-        with patch("main.httpx.AsyncClient", factory):
-            out = asyncio.run(main._llm_complete(
+        with patch("httpx.AsyncClient", factory):
+            out = asyncio.run(cloud._llm_complete(
                 "ttempvnn/0bserverx-qwen3.8:latest",
                 [{"role": "user", "content": "ping"}]))
         self.assertEqual(out, "ollama-pong")
-        self.assertEqual(calls, [("POST", main.OLLAMA + "/api/chat")])
+        self.assertEqual(calls, [("POST", core.OLLAMA + "/api/chat")])
 
 
 class TestPumpStreamer(unittest.TestCase):

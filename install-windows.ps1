@@ -1,6 +1,6 @@
-<#
+﻿<#
 .SYNOPSIS
-    LLM Coder - Uncensored Edition - Windows installer.
+    AI Copper Maker - Windows installer.
 
 .DESCRIPTION
     Windows equivalent of install.sh: installs Ollama, detects GPU/RAM to
@@ -10,9 +10,8 @@
     closest Windows equivalent of the systemd --user service install.sh
     offers on Linux.
 
-    UNVERIFIED: written without a Windows machine to test against (this
-    session only had a Linux box available). Review before relying on it,
-    and report back anything that doesn't work so it can be fixed.
+    Keep this file's UTF-8 mark (BOM): Windows PowerShell 5.1 misreads the
+    script without it.
 #>
 
 $ErrorActionPreference = "Stop"
@@ -31,7 +30,7 @@ Write-Host @"
   ██║     ██║     ██║╚██╔╝██║    ██║     ██║   ██║██║  ██║██╔══╝  ██╔══██╗
   ███████╗███████╗██║ ╚═╝ ██║    ╚██████╗╚██████╔╝██████╔╝███████╗██║  ██║
   ╚══════╝╚══════╝╚═╝     ╚═╝     ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝
-  LLM Coder — Uncensored Edition REV 1.1 (Windows)
+  AI Copper Maker — Uncensored Edition (Windows)
 
 "@ -ForegroundColor Cyan
 
@@ -43,10 +42,9 @@ if (-not $ollamaCmd) {
     $winget = Get-Command winget -ErrorAction SilentlyContinue
     $installed = $false
     if ($winget) {
-        try {
-            winget install --id Ollama.Ollama -e --silent --accept-package-agreements --accept-source-agreements
-            $installed = $true
-        } catch {
+        winget install --id Ollama.Ollama -e --silent --accept-package-agreements --accept-source-agreements
+        $installed = $LASTEXITCODE -eq 0
+        if (-not $installed) {
             Write-WarnMsg "winget install failed, falling back to the official installer download..."
         }
     }
@@ -173,9 +171,10 @@ if ($chosenModel -ne "") {
     $configFile = Join-Path $ScriptDir "config.json"
     if (Test-Path $configFile) {
         try {
-            $cfg = Get-Content $configFile -Raw | ConvertFrom-Json
+            $cfg = Get-Content $configFile -Raw -Encoding UTF8 | ConvertFrom-Json
             $cfg | Add-Member -NotePropertyName default_model -NotePropertyValue $chosenModel -Force
-            $cfg | ConvertTo-Json -Depth 10 | Set-Content $configFile
+            # Windows PowerShell's own UTF-8 starts with a mark that Python's JSON reader rejects.
+            [System.IO.File]::WriteAllText($configFile, ($cfg | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding $false))
             Write-Success "Set default_model to $chosenModel in config.json"
         } catch {
             Write-WarnMsg "Couldn't update config.json default_model: $_"
@@ -191,18 +190,27 @@ if (-not $pythonCmd) {
     Write-ErrMsg "Python not found. Install Python 3.11+ from https://python.org/downloads (check 'Add python.exe to PATH' during install) or 'winget install Python.Python.3.12', then re-run this script."
     exit 1
 }
+# "python" may be the Microsoft Store placeholder, which only opens the Store.
+& $pythonCmd.Source -c "import sys; sys.exit(sys.version_info < (3, 11))" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    Write-ErrMsg "Python 3.11 or newer is needed ($($pythonCmd.Source) is older or does not run). Install it from https://python.org/downloads or with 'winget install Python.Python.3.12', then re-run this script."
+    exit 1
+}
 
 $backendDir = Join-Path $ScriptDir "backend"
 Push-Location $backendDir
 try {
     $venvDir = Join-Path $backendDir "venv"
-    if (-not (Test-Path $venvDir)) {
-        & $pythonCmd.Source -m venv venv
+    # A failed "venv" leaves a folder without pip behind, so look for pip itself.
+    if (-not (Test-Path (Join-Path $venvDir "Scripts\pip.exe"))) {
+        & $pythonCmd.Source -m venv --clear venv
+        if ($LASTEXITCODE -ne 0) { Write-ErrMsg "Could not create the Python environment."; exit 1 }
         Write-Success "Virtual environment created"
     }
     $venvPython = Join-Path $venvDir "Scripts\python.exe"
     & $venvPython -m pip install --quiet --upgrade pip
     & $venvPython -m pip install --quiet -r requirements.txt
+    if ($LASTEXITCODE -ne 0) { Write-ErrMsg "Could not install the Python dependencies; see the messages above."; exit 1 }
     Write-Success "Python dependencies installed"
 } finally {
     Pop-Location
@@ -216,9 +224,7 @@ try {
 # low-risk, easily-reversible package). Every step is independently
 # best-effort: this backend's LSP panel just shows whichever of these it
 # can't find as "missing", so nothing here should block the rest of setup.
-# UNVERIFIED along with the rest of this script (see the header) — winget
-# package IDs in particular are the most likely thing to have drifted by
-# the time this actually runs on a real Windows machine.
+# Not tested on a real machine yet: the winget package IDs may have drifted.
 Write-Host ""
 $installLsp = Read-Host "Install Language Servers (rust-analyzer, pylsp, clangd — for inline code diagnostics)? [Y/n]"
 if ($installLsp -notmatch "^[Nn]") {
@@ -235,6 +241,7 @@ if ($installLsp -notmatch "^[Nn]") {
         if ($rustupCmd) {
             try {
                 rustup component add rust-analyzer | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "rustup failed" }
                 Write-Success "rust-analyzer installed"
             } catch {
                 Write-WarnMsg "Could not install rust-analyzer via rustup — skipping"
@@ -259,6 +266,7 @@ if ($installLsp -notmatch "^[Nn]") {
     } else {
         try {
             & $pythonCmd.Source -m pip install --quiet --user python-lsp-server
+            if ($LASTEXITCODE -ne 0) { throw "pip failed" }
             Write-Success "pylsp installed"
         } catch {
             Write-WarnMsg "Could not install pylsp — Python LSP support will show as missing"
@@ -276,6 +284,7 @@ if ($installLsp -notmatch "^[Nn]") {
         if ($winget) {
             try {
                 winget install --id LLVM.LLVM -e --silent --accept-package-agreements --accept-source-agreements
+                if ($LASTEXITCODE -ne 0) { throw "winget failed" }
                 Write-Success "clangd installed (via LLVM)"
             } catch {
                 Write-WarnMsg "Could not install clangd via winget — install LLVM manually (https://llvm.org) for C/C++ LSP support"
@@ -301,7 +310,7 @@ if ($installLsp -notmatch "^[Nn]") {
 # Windows' closest equivalent of the systemd --user service on Linux: keeps
 # the app (and Routines) running across logins without a terminal open.
 Write-Host ""
-$installTask = Read-Host "Register LLM Coder to auto-start at logon (keeps Routines running)? [y/N]"
+$installTask = Read-Host "Register AI Copper Maker to auto-start at logon (keeps Routines running)? [y/N]"
 if ($installTask -match "^[Yy]") {
     $launchScript = Join-Path $ScriptDir "launch-windows.ps1"
     $action = New-ScheduledTaskAction -Execute "powershell.exe" `
@@ -317,13 +326,13 @@ if ($installTask -match "^[Yy]") {
         Write-WarnMsg "Could not register the Scheduled Task: $_"
     }
 } else {
-    Write-Info "Skipping auto-start — run launch-windows.ps1 manually (or the Start Menu shortcut) when you want to use LLM Coder"
+    Write-Info "Skipping auto-start — run launch-windows.ps1 manually (or the Start Menu shortcut) when you want to use AI Copper Maker"
 }
 
 # ── 6. Done ────────────────────────────────────────────────────────────────
 Write-Host ""
 Write-Host "╔══════════════════════════════════════════════════════╗" -ForegroundColor Green
-Write-Host "║  LLM Coder — Uncensored Edition REV 1.1            ║" -ForegroundColor Green
+Write-Host "║  AI Copper Maker — Uncensored Edition              ║" -ForegroundColor Green
 Write-Host "║  Installation complete!                             ║" -ForegroundColor Green
 Write-Host "║  Run: launch-windows.ps1 (or the logon task, if set) ║" -ForegroundColor Green
 Write-Host "╚══════════════════════════════════════════════════════╝" -ForegroundColor Green

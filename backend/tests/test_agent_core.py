@@ -6,7 +6,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import main
+import agent
+import agent_tools
+import cloud
+import core
+import files_api
+import httpx
+import search_api
+from http_util import normalize_usage
 
 
 class AgentCoreTests(unittest.TestCase):
@@ -21,9 +28,9 @@ class AgentCoreTests(unittest.TestCase):
             prompts.append(history[0]["content"])
             return "summary"
 
-        with patch.object(main, "_llm_complete", side_effect=fake_complete):
+        with patch.object(cloud, "_llm_complete", side_effect=fake_complete):
             replacement, summary = asyncio.run(
-                main._compact_conv(messages, keep_last=6, model="test-model")
+                agent._compact_conv(messages, keep_last=6, model="test-model")
             )
 
         self.assertEqual(summary, "summary")
@@ -35,25 +42,25 @@ class AgentCoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "data.json"
             path.write_text("[1]")
-            main._JSON_LIST_CACHE.clear()
-            first = main._load_json_list(path)
+            core._JSON_LIST_CACHE.clear()
+            first = core._load_json_list(path)
             first.append(2)
-            self.assertEqual(main._load_json_list(path), [1])
+            self.assertEqual(core._load_json_list(path), [1])
 
     def test_json_list_cache_does_not_cache_parse_failures(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "data.json"
             path.write_text("{broken")
-            main._JSON_LIST_CACHE.clear()
-            self.assertEqual(main._load_json_list(path), [])
+            core._JSON_LIST_CACHE.clear()
+            self.assertEqual(core._load_json_list(path), [])
             path.write_text("[3]")
             os.utime(path, (path.stat().st_atime, path.stat().st_mtime + 1))
-            self.assertEqual(main._load_json_list(path), [3])
+            self.assertEqual(core._load_json_list(path), [3])
 
     def test_task_schema_and_instructions_match(self):
-        task = next(tool["function"] for tool in main.TOOLS if tool["function"]["name"] == "task")
+        task = next(tool["function"] for tool in agent_tools.TOOLS if tool["function"]["name"] == "task")
         self.assertIn("agent", task["parameters"]["properties"])
-        instructions = main._agent_tool_instructions()
+        instructions = agent._agent_tool_instructions()
         self.assertNotIn("run tools", instructions)
         self.assertIn("run_command", instructions)
 
@@ -61,30 +68,30 @@ class AgentCoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as mounted:
             target = Path(mounted) / "notes.txt"
             target.write_text("mounted content")
-            request = main.FileSearchRequest(pattern="*", path=mounted)
-            with patch.object(main, "BASE_PROJECTS", home), patch.object(
-                main, "_wide_scan_roots", return_value=[Path(home), Path(mounted)]
+            request = files_api.FileSearchRequest(pattern="*", path=mounted)
+            with patch.object(files_api, "BASE_PROJECTS", home), patch.object(
+                files_api, "_wide_scan_roots", return_value=[Path(home), Path(mounted)]
             ):
-                result = main.search_files(request)
+                result = files_api.search_files(request)
             self.assertTrue(result["results"])
             self.assertEqual(result["results"][0]["path"], str(target))
 
     def test_native_tool_call_converts_to_agent_fence(self):
         call = {"name": "read_file", "input": json.dumps({"path": "notes.txt"})}
         self.assertEqual(
-            main._native_tool_call_to_fence(call),
+            agent._native_tool_call_to_fence(call),
             '```tool\n{"name": "read_file", "arguments": {"path": "notes.txt"}}\n```',
         )
 
     def test_provider_usage_is_normalized_for_compaction(self):
-        usage = main.normalize_usage({"prompt_tokens": 12, "completion_tokens": 4})
+        usage = normalize_usage({"prompt_tokens": 12, "completion_tokens": 4})
         self.assertEqual(usage["prompt_eval_count"], 12)
         self.assertEqual(usage["eval_count"], 4)
 
     def test_auto_compaction_allows_tool_result_turns(self):
         conv = [{"role": "tool", "content": "result"}] * 10
         self.assertTrue(
-            main._should_auto_compact(
+            agent._should_auto_compact(
                 conv,
                 usage={"prompt_eval_count": 80, "eval_count": 1},
                 window=100,
@@ -96,12 +103,12 @@ class AgentCoreTests(unittest.TestCase):
     def test_repeat_signature_uses_full_canonical_arguments(self):
         left = {"content": "a" * 3000}
         right = {"content": "b" * 3000}
-        self.assertNotEqual(main._tool_call_signature("write_file", left), main._tool_call_signature("write_file", right))
+        self.assertNotEqual(agent._tool_call_signature("write_file", left), agent._tool_call_signature("write_file", right))
 
     def test_slugify_provider_name_matches_existing_key_convention(self):
-        self.assertEqual(main._slugify_provider_name("NVIDIA NIM"), "nvidianim")
-        self.assertEqual(main._slugify_provider_name("Ollama Cloud"), "ollamacloud")
-        self.assertEqual(main._slugify_provider_name("Together AI (Free)"), "togetheraifree")
+        self.assertEqual(cloud._slugify_provider_name("NVIDIA NIM"), "nvidianim")
+        self.assertEqual(cloud._slugify_provider_name("Ollama Cloud"), "ollamacloud")
+        self.assertEqual(cloud._slugify_provider_name("Together AI (Free)"), "togetheraifree")
 
     def test_register_free_llm_api_providers_wires_new_gateway(self):
         fixture = {
@@ -118,26 +125,26 @@ class AgentCoreTests(unittest.TestCase):
             data_path = Path(directory) / "data.json"
             data_path.write_text(json.dumps(fixture))
             with (
-                patch.object(main, "_FREE_LLM_APIS_DATA", data_path),
-                patch.object(main, "CLOUD_PROVIDERS", dict(main.CLOUD_PROVIDERS)),
-                patch.object(main, "OPENAI_COMPATIBLE_BASE_URLS", dict(main.OPENAI_COMPATIBLE_BASE_URLS)),
-                patch.object(main, "GATEWAY_MODEL_CHOICES", dict(main.GATEWAY_MODEL_CHOICES)),
-                patch.object(main, "GATEWAY_LIVE_PRICING_FETCHERS", dict(main.GATEWAY_LIVE_PRICING_FETCHERS)),
-                patch.object(main, "_API_KEY_ENV", dict(main._API_KEY_ENV)),
+                patch.object(cloud, "_FREE_LLM_APIS_DATA", data_path),
+                patch.object(cloud, "CLOUD_PROVIDERS", dict(cloud.CLOUD_PROVIDERS)),
+                patch.object(cloud, "OPENAI_COMPATIBLE_BASE_URLS", dict(cloud.OPENAI_COMPATIBLE_BASE_URLS)),
+                patch.object(cloud, "GATEWAY_MODEL_CHOICES", dict(cloud.GATEWAY_MODEL_CHOICES)),
+                patch.object(cloud, "GATEWAY_LIVE_PRICING_FETCHERS", dict(cloud.GATEWAY_LIVE_PRICING_FETCHERS)),
+                patch.object(core, "_API_KEY_ENV", dict(core._API_KEY_ENV)),
             ):
-                main._register_free_llm_api_providers()
+                cloud._register_free_llm_api_providers()
 
                 self.assertEqual(
-                    main.CLOUD_PROVIDERS["testonlycloud"],
+                    cloud.CLOUD_PROVIDERS["testonlycloud"],
                     {"label": "Testonly Cloud (free)", "default_model": "testonly-model-1"},
                 )
-                self.assertEqual(main.OPENAI_COMPATIBLE_BASE_URLS["testonlycloud"], "https://api.testonly.example/v1")
+                self.assertEqual(cloud.OPENAI_COMPATIBLE_BASE_URLS["testonlycloud"], "https://api.testonly.example/v1")
                 self.assertEqual(
-                    main.GATEWAY_MODEL_CHOICES["testonlycloud"],
+                    cloud.GATEWAY_MODEL_CHOICES["testonlycloud"],
                     [{"model": "testonly-model-1", "label": "testonly-model-1"}, {"model": "testonly-model-2", "label": "testonly-model-2"}],
                 )
-                self.assertTrue(callable(main.GATEWAY_LIVE_PRICING_FETCHERS["testonlycloud"]))
-                self.assertEqual(main._API_KEY_ENV["testonlycloud"], "TESTONLY_CLOUD_API_KEY")
+                self.assertTrue(callable(cloud.GATEWAY_LIVE_PRICING_FETCHERS["testonlycloud"]))
+                self.assertEqual(core._API_KEY_ENV["testonlycloud"], "TESTONLY_CLOUD_API_KEY")
 
     def test_register_free_llm_api_providers_skips_unsuitable_entries(self):
         fixture = {
@@ -175,31 +182,31 @@ class AgentCoreTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             data_path = Path(directory) / "data.json"
             data_path.write_text(json.dumps(fixture))
-            original_groq = dict(main.CLOUD_PROVIDERS["groq"])
+            original_groq = dict(cloud.CLOUD_PROVIDERS["groq"])
             with (
-                patch.object(main, "_FREE_LLM_APIS_DATA", data_path),
-                patch.object(main, "CLOUD_PROVIDERS", dict(main.CLOUD_PROVIDERS)),
-                patch.object(main, "OPENAI_COMPATIBLE_BASE_URLS", dict(main.OPENAI_COMPATIBLE_BASE_URLS)),
-                patch.object(main, "GATEWAY_MODEL_CHOICES", dict(main.GATEWAY_MODEL_CHOICES)),
-                patch.object(main, "GATEWAY_LIVE_PRICING_FETCHERS", dict(main.GATEWAY_LIVE_PRICING_FETCHERS)),
-                patch.object(main, "_API_KEY_ENV", dict(main._API_KEY_ENV)),
+                patch.object(cloud, "_FREE_LLM_APIS_DATA", data_path),
+                patch.object(cloud, "CLOUD_PROVIDERS", dict(cloud.CLOUD_PROVIDERS)),
+                patch.object(cloud, "OPENAI_COMPATIBLE_BASE_URLS", dict(cloud.OPENAI_COMPATIBLE_BASE_URLS)),
+                patch.object(cloud, "GATEWAY_MODEL_CHOICES", dict(cloud.GATEWAY_MODEL_CHOICES)),
+                patch.object(cloud, "GATEWAY_LIVE_PRICING_FETCHERS", dict(cloud.GATEWAY_LIVE_PRICING_FETCHERS)),
+                patch.object(core, "_API_KEY_ENV", dict(core._API_KEY_ENV)),
             ):
-                main._register_free_llm_api_providers()
+                cloud._register_free_llm_api_providers()
 
-                self.assertEqual(main.CLOUD_PROVIDERS["groq"], original_groq)
-                self.assertNotIn("templatedthing", main.CLOUD_PROVIDERS)
-                self.assertNotIn("nomodelsprovider", main.CLOUD_PROVIDERS)
-                self.assertNotIn("cohere", main.CLOUD_PROVIDERS)
+                self.assertEqual(cloud.CLOUD_PROVIDERS["groq"], original_groq)
+                self.assertNotIn("templatedthing", cloud.CLOUD_PROVIDERS)
+                self.assertNotIn("nomodelsprovider", cloud.CLOUD_PROVIDERS)
+                self.assertNotIn("cohere", cloud.CLOUD_PROVIDERS)
 
     def test_register_free_llm_api_providers_is_noop_without_vendored_clone(self):
         with tempfile.TemporaryDirectory() as directory:
             missing_path = Path(directory) / "data.json"
             with (
-                patch.object(main, "_FREE_LLM_APIS_DATA", missing_path),
-                patch.object(main, "CLOUD_PROVIDERS", dict(main.CLOUD_PROVIDERS)) as providers,
+                patch.object(cloud, "_FREE_LLM_APIS_DATA", missing_path),
+                patch.object(cloud, "CLOUD_PROVIDERS", dict(cloud.CLOUD_PROVIDERS)) as providers,
             ):
                 before = dict(providers)
-                main._register_free_llm_api_providers()
+                cloud._register_free_llm_api_providers()
                 self.assertEqual(providers, before)
 
     def test_register_free_llm_api_providers_is_noop_on_malformed_json(self):
@@ -207,11 +214,11 @@ class AgentCoreTests(unittest.TestCase):
             data_path = Path(directory) / "data.json"
             data_path.write_text("{not valid json")
             with (
-                patch.object(main, "_FREE_LLM_APIS_DATA", data_path),
-                patch.object(main, "CLOUD_PROVIDERS", dict(main.CLOUD_PROVIDERS)) as providers,
+                patch.object(cloud, "_FREE_LLM_APIS_DATA", data_path),
+                patch.object(cloud, "CLOUD_PROVIDERS", dict(cloud.CLOUD_PROVIDERS)) as providers,
             ):
                 before = dict(providers)
-                main._register_free_llm_api_providers()
+                cloud._register_free_llm_api_providers()
                 self.assertEqual(providers, before)
 
 
@@ -302,38 +309,38 @@ class AirllmIntegrationTests(unittest.TestCase):
         _FakeAsyncClient.json_by_url = self.jsonb
 
     def _patch_client(self, fake_cls):
-        return patch.object(main.httpx, "AsyncClient", fake_cls)
+        return patch.object(httpx, "AsyncClient", fake_cls)
 
     def test_airllm_namespace_detection(self):
-        self.assertTrue(main._is_airllm_model("airllm/meta-llama/Llama-3.1-8B-Instruct"))
-        self.assertFalse(main._is_airllm_model("llama-cpp/model.gguf"))
-        self.assertFalse(main._is_airllm_model("ollama-qwen"))
+        self.assertTrue(cloud._is_airllm_model("airllm/meta-llama/Llama-3.1-8B-Instruct"))
+        self.assertFalse(cloud._is_airllm_model("llama-cpp/model.gguf"))
+        self.assertFalse(cloud._is_airllm_model("ollama-qwen"))
 
     def test_local_backend_resolution_covers_all_three_servers(self):
         self.assertEqual(
-            main._local_openai_compatible_backend("lmstudio/some-model"),
-            (main.LMSTUDIO, "some-model"))
+            cloud._local_openai_compatible_backend("lmstudio/some-model"),
+            (core.LMSTUDIO, "some-model"))
         self.assertEqual(
-            main._local_openai_compatible_backend("llama-cpp/m.gguf"),
-            (main.LLAMA_CPP, "m.gguf"))
+            cloud._local_openai_compatible_backend("llama-cpp/m.gguf"),
+            (core.LLAMA_CPP, "m.gguf"))
         self.assertEqual(
-            main._local_openai_compatible_backend("airllm/Qwen/Qwen3-30B-A3B"),
-            (main.AIRLLM, "Qwen/Qwen3-30B-A3B"))
-        self.assertIsNone(main._local_openai_compatible_backend("qwen2.5-coder:32b"))
+            cloud._local_openai_compatible_backend("airllm/Qwen/Qwen3-30B-A3B"),
+            (core.AIRLLM, "Qwen/Qwen3-30B-A3B"))
+        self.assertIsNone(cloud._local_openai_compatible_backend("qwen2.5-coder:32b"))
 
     def test_llm_complete_sends_airllm_to_airllm_server_with_stripped_id(self):
-        url = f"{main.AIRLLM}/v1/chat/completions"
+        url = f"{core.AIRLLM}/v1/chat/completions"
         self.jsonb[url] = {"choices": [{"message": {"content": "air answer"}}]}
         # _llm_complete verifies the sidecar has the model loaded first.
-        self.jsonb[f"{main.AIRLLM}/health"] = {
+        self.jsonb[f"{core.AIRLLM}/health"] = {
             "ok": True, "model": "Qwen/Qwen3-30B-A3B", "loading": None, "error": None}
         with self._patch_client(_FakeAsyncClient):
-            answer = asyncio.run(main._llm_complete("airllm/Qwen/Qwen3-30B-A3B",
+            answer = asyncio.run(cloud._llm_complete("airllm/Qwen/Qwen3-30B-A3B",
                                                     [{"role": "user", "content": "hi"}]))
         self.assertEqual(answer, "air answer")
 
     def test_stream_openai_compatible_chat_yields_token_tool_and_usage_events(self):
-        url = f"{main.AIRLLM}/v1/chat/completions"
+        url = f"{core.AIRLLM}/v1/chat/completions"
         self.sse[url] = _sse_bytes([
             {"choices": [{"delta": {"content": "Hel"}}]},
             {"choices": [{"delta": {"content": "lo!"}}]},
@@ -345,8 +352,8 @@ class AirllmIntegrationTests(unittest.TestCase):
         ])
         async def collect():
             return [
-                ev async for ev in main._stream_openai_compatible_chat(
-                    main.AIRLLM, "some-model", [{"role": "user", "content": "x"}])
+                ev async for ev in cloud._stream_openai_compatible_chat(
+                    core.AIRLLM, "some-model", [{"role": "user", "content": "x"}])
             ]
 
         with self._patch_client(_FakeAsyncClient):
@@ -359,20 +366,20 @@ class AirllmIntegrationTests(unittest.TestCase):
         self.assertEqual(events[5]["usage"]["eval_count"], 3)
 
     def test_agent_turns_routes_airllm_models_through_openai_compatible_stream(self):
-        url = f"{main.AIRLLM}/v1/chat/completions"
+        url = f"{core.AIRLLM}/v1/chat/completions"
         self.sse[url] = _sse_bytes([
             {"choices": [{"delta": {"content": "Done: 2+2=4."}}]},
             {"choices": [], "usage": {"prompt_tokens": 20, "completion_tokens": 6}},
         ])
         # The agent loop verifies the sidecar has the model loaded first.
-        self.jsonb[f"{main.AIRLLM}/health"] = {
+        self.jsonb[f"{core.AIRLLM}/health"] = {
             "ok": True, "model": "some-model", "loading": None, "error": None}
 
         conv = [{"role": "user", "content": "what is 2+2?"}]
 
         async def drive():
             seen = []
-            async for ev in main._agent_turns("airllm/some-model", conv, max_turns=3, tier="free",
+            async for ev in agent._agent_turns("airllm/some-model", conv, max_turns=3, tier="free",
                                               continuous=False):
                 seen.append(ev)
             return seen
@@ -397,17 +404,17 @@ class AirllmIntegrationTests(unittest.TestCase):
         # empty assistant row was persisted to the session. It must count
         # as a failed attempt instead — reported, retried within the same
         # 3-attempt budget as stream errors, with no empty reply folded in.
-        url = f"{main.LLAMA_CPP}/v1/chat/completions"
+        url = f"{core.LLAMA_CPP}/v1/chat/completions"
         self.sse[url] = _sse_bytes([
             {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 0}},
         ])
-        self.jsonb[f"{main.OLLAMA}/api/show"] = {"details": {"context_length": 16384}}
+        self.jsonb[f"{core.OLLAMA}/api/show"] = {"details": {"context_length": 16384}}
 
         conv = [{"role": "user", "content": "what is 2+2?"}]
 
         async def drive():
             seen = []
-            async for ev in main._agent_turns("llama-cpp/model.gguf", conv, max_turns=3,
+            async for ev in agent._agent_turns("llama-cpp/model.gguf", conv, max_turns=3,
                                               tier="free", continuous=False):
                 seen.append(ev)
             return seen
@@ -431,7 +438,7 @@ class WebSearchFallbackTests(unittest.TestCase):
         _FakeAsyncClient.calls = []
 
     def _patch_client(self):
-        return patch.object(main.httpx, "AsyncClient", _FakeAsyncClient)
+        return patch.object(httpx, "AsyncClient", _FakeAsyncClient)
 
     def test_wikipedia_fallback_parses_full_text_search_shape(self):
         # The fallback must use `list=search` (full-text relevance): opensearch
@@ -445,7 +452,7 @@ class WebSearchFallbackTests(unittest.TestCase):
                         "with confirmed orbits&#039;"}]}}
 
         async def run():
-            return await main._wikipedia_search(
+            return await search_api._wikipedia_search(
                 "current count of moons for each planet in the solar system", 5)
 
         with self._patch_client():
@@ -462,7 +469,7 @@ class WebSearchFallbackTests(unittest.TestCase):
         self.jsonb[url] = ["query", ["Some page"], ["desc"], ["https://x"]]
 
         async def run():
-            return await main._wikipedia_search("anything", 5)
+            return await search_api._wikipedia_search("anything", 5)
 
         with self._patch_client():
             self.assertEqual(asyncio.run(run()), [])

@@ -31,7 +31,7 @@ cat <<'EOF'
   ██║     ██║     ██║╚██╔╝██║    ██║     ██║   ██║██║  ██║██╔══╝  ██╔══██╗
   ███████╗███████╗██║ ╚═╝ ██║    ╚██████╗╚██████╔╝██████╔╝███████╗██║  ██║
   ╚══════╝╚══════╝╚═╝     ╚═╝     ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝
-  AI Copper Maker — Uncensored Edition REV 1.1
+  AI Copper Maker — Uncensored Edition
 EOF
 echo -e "${NC}"
 
@@ -62,11 +62,13 @@ if [ -n "$DOCKER_CMD" ]; then
             warn "docker-compose not found, building manually..."
             $DOCKER_CMD build -t llm-coder .
             $DOCKER_CMD run -d --name llm-coder-ollama -v ollama-models:/root/.ollama --network host ollama/ollama
-            $DOCKER_CMD run -d --name llm-coder-app -p 127.0.0.1:8081:8081 -e OLLAMA_HOST=http://localhost:11434 -v projects:/root/Downloads/LLM-CODER llm-coder
+            # Host network, as in docker-compose.yml: the app listens on
+            # 127.0.0.1 only, which a published port cannot reach.
+            $DOCKER_CMD run -d --name llm-coder-app --network host -e OLLAMA_HOST=http://localhost:11434 -v projects:/root/Downloads/LLM-CODER llm-coder
         }
         echo ""
         echo -e "${GREEN}╔══════════════════════════════════════════════════════╗${NC}"
-        echo -e "${GREEN}║  AI Copper Maker — Uncensored Edition v0.1.1             ║${NC}"
+        echo -e "${GREEN}║  AI Copper Maker — Uncensored Edition                ║${NC}"
         echo -e "${GREEN}║  Running in Docker!                                 ║${NC}"
         echo -e "${GREEN}║  Open http://localhost:8081                         ║${NC}"
         echo -e "${GREEN}╚══════════════════════════════════════════════════════╝${NC}"
@@ -180,7 +182,7 @@ fi
 # Pick the best-fitting model for the detected budget. These are official
 # Ollama library tags (same ones the backend's /api/models/catalog serves).
 # The app's "uncensored" behavior mainly comes from its system prompt (see
-# UNCENSORED_SYSTEM in backend/main.py), not from requiring specially
+# UNCENSORED_SYSTEM in backend/core.py), not from requiring specially
 # abliterated weights, so a stock coder model works well at every tier;
 # qwen2.5-coder:32b-abliterated is offered separately as a true-weights
 # uncensored option where hardware can actually run it.
@@ -243,8 +245,10 @@ fi
 info "Setting up Python environment..."
 cd "$SCRIPT_DIR/backend"
 
-if [[ ! -d "venv" ]]; then
-    python3 -m venv venv
+# A failed "venv" leaves a folder without pip behind, so look for pip itself.
+if [[ ! -x "venv/bin/pip" ]]; then
+    command -v python3 &>/dev/null || error "Python 3 not found. Install Python 3.11 or newer, then run this script again."
+    python3 -m venv --clear venv || error "Could not create the Python environment. On Debian/Ubuntu: sudo apt install python3-venv, then run this script again."
     success "Virtual environment created"
 fi
 
@@ -384,7 +388,7 @@ PLISTEOF
             warn "Could not load the launch agent — try manually: launchctl load -w $PLIST_PATH"
         fi
     else
-        info "Skipping launch agent — run ./launch.sh manually when you want to use LLM Coder"
+        info "Skipping launch agent — run ./launch.sh manually when you want to use AI Copper Maker"
     fi
 else
     read -rp "Install AI Copper Maker as a systemd user service (auto-start, keeps Routines running)? [y/N]: " install_service
@@ -393,7 +397,7 @@ else
         mkdir -p "$SERVICE_DIR"
         cat > "$SERVICE_DIR/llm-coder.service" <<SERVICEEOF
 [Unit]
-Description=LLM Coder - Uncensored Edition
+Description=AI Copper Maker
 After=network.target
 
 [Service]
@@ -422,14 +426,14 @@ SERVICEEOF
             warn "Could not enable the service (is systemd user linger enabled? try: loginctl enable-linger \$USER)"
         fi
     else
-        info "Skipping systemd service — run ./launch.sh manually when you want to use LLM Coder"
+        info "Skipping systemd service — run ./launch.sh manually when you want to use AI Copper Maker"
     fi
 fi
 
 # ── 6. Done ────────────────────────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}╔══════════════════════════════════════════════════════╗${NC}"
-echo -e "${GREEN}║  AI Copper Maker — Uncensored Edition REV 1.1            ║${NC}"
+echo -e "${GREEN}║  AI Copper Maker — Uncensored Edition                ║${NC}"
 echo -e "${GREEN}║  Installation complete!                             ║${NC}"
 echo -e "${GREEN}║  Run: ./launch.sh (or the auto-start service, if set up)║${NC}"
 echo -e "${GREEN}╚══════════════════════════════════════════════════════╝${NC}"

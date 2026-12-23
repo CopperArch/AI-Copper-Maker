@@ -13,9 +13,7 @@
 ;                                                 ever end up in the package)
 ;   /DAPP_VERSION="1.1.0"
 ;
-; UNVERIFIED: this .nsi was written and compiled on Linux (via makensis) —
-; there is no Windows machine in this environment to actually run the
-; resulting .exe against. Review before distributing it.
+; Not tested yet: running the finished .exe. CI only builds it.
 
 !ifndef STAGE_DIR
   !error "STAGE_DIR must be defined, e.g. makensis /DSTAGE_DIR=path /DAPP_VERSION=1.1.0 installer.nsi"
@@ -25,6 +23,15 @@
 !endif
 
 !include "MUI2.nsh"
+
+; Used by both the installer (shortcuts of older versions) and the uninstaller.
+!macro RemoveShortcuts NAME
+  Delete "$SMPROGRAMS\${NAME}\${NAME}.lnk"
+  Delete "$SMPROGRAMS\${NAME}\First-Time Setup.lnk"
+  Delete "$SMPROGRAMS\${NAME}\Uninstall.lnk"
+  RMDir "$SMPROGRAMS\${NAME}"
+  Delete "$DESKTOP\${NAME}.lnk"
+!macroend
 
 Name "AI Copper Maker"
 OutFile "dist\AI-Copper-Maker-Setup.exe"
@@ -40,11 +47,11 @@ InstallDir "$LOCALAPPDATA\Programs\AI-Copper-Maker"
 InstallDirRegKey HKCU "Software\LLM-Coder" "InstallDir"
 
 VIProductVersion "${APP_VERSION}.0"
-VIAddVersionKey "ProductName" "LLM Coder — Uncensored Edition"
+VIAddVersionKey "ProductName" "AI Copper Maker"
 VIAddVersionKey "FileVersion" "${APP_VERSION}.0"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}.0"
 VIAddVersionKey "LegalCopyright" "CopperArch"
-VIAddVersionKey "FileDescription" "LLM Coder installer"
+VIAddVersionKey "FileDescription" "AI Copper Maker installer"
 
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN "$INSTDIR\install-windows.bat"
@@ -61,7 +68,7 @@ VIAddVersionKey "FileDescription" "LLM Coder installer"
 
 !insertmacro MUI_LANGUAGE "English"
 
-Section "LLM Coder (required)" SecMain
+Section "AI Copper Maker (required)" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*.*"
@@ -69,24 +76,22 @@ Section "LLM Coder (required)" SecMain
   WriteRegStr HKCU "Software\LLM-Coder" "InstallDir" "$INSTDIR"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-  CreateDirectory "$SMPROGRAMS\LLM Coder"
-  CreateShortCut "$SMPROGRAMS\LLM Coder\LLM Coder.lnk" "$INSTDIR\launch-windows.bat" "" "$INSTDIR\launch-windows.bat" 0
-  CreateShortCut "$SMPROGRAMS\LLM Coder\First-Time Setup.lnk" "$INSTDIR\install-windows.bat" "" "$INSTDIR\install-windows.bat" 0
-  CreateShortCut "$SMPROGRAMS\LLM Coder\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
-  CreateShortCut "$DESKTOP\LLM Coder.lnk" "$INSTDIR\launch-windows.bat" "" "$INSTDIR\launch-windows.bat" 0
+  !insertmacro RemoveShortcuts "LLM Coder"
+  CreateDirectory "$SMPROGRAMS\AI Copper Maker"
+  CreateShortCut "$SMPROGRAMS\AI Copper Maker\AI Copper Maker.lnk" "$INSTDIR\launch-windows.bat" "" "$INSTDIR\launch-windows.bat" 0
+  CreateShortCut "$SMPROGRAMS\AI Copper Maker\First-Time Setup.lnk" "$INSTDIR\install-windows.bat" "" "$INSTDIR\install-windows.bat" 0
+  CreateShortCut "$SMPROGRAMS\AI Copper Maker\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
+  CreateShortCut "$DESKTOP\AI Copper Maker.lnk" "$INSTDIR\launch-windows.bat" "" "$INSTDIR\launch-windows.bat" 0
 SectionEnd
 
 Section "Uninstall"
   MessageBox MB_YESNO|MB_ICONQUESTION \
-    "This will delete the LLM Coder program folder, which also holds your saved conversations, email/calendar accounts, skills, and settings (they live alongside the code, the same way the Linux/macOS install works).$\n$\nMake sure LLM Coder isn't currently running (close its console window / the browser tab won't stop the backend), then continue to delete everything?" \
+    "This will delete the AI Copper Maker program folder, which also holds your saved conversations, email/calendar accounts, skills, and settings (they live alongside the code, the same way the Linux/macOS install works).$\n$\nMake sure AI Copper Maker isn't currently running (close its console window / the browser tab won't stop the backend), then continue to delete everything?" \
     IDYES +2
   Abort
 
   RMDir /r "$INSTDIR"
-  Delete "$SMPROGRAMS\LLM Coder\LLM Coder.lnk"
-  Delete "$SMPROGRAMS\LLM Coder\First-Time Setup.lnk"
-  Delete "$SMPROGRAMS\LLM Coder\Uninstall.lnk"
-  RMDir "$SMPROGRAMS\LLM Coder"
-  Delete "$DESKTOP\LLM Coder.lnk"
+  !insertmacro RemoveShortcuts "AI Copper Maker"
+  !insertmacro RemoveShortcuts "LLM Coder"
   DeleteRegKey HKCU "Software\LLM-Coder"
 SectionEnd

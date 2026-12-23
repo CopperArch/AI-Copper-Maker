@@ -1,0 +1,69 @@
+name: Test
+
+on:
+  push:
+    branches: [master, overhaul]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -c "import platform; print(platform.platform(), platform.machine())"
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest -q tests
+      - name: Start the server and ask it for the page
+        run: |
+          python -m uvicorn main:app --host 127.0.0.1 --port 8081 &
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:8081/api/version && break; sleep 0.5; done
+          curl -fs http://127.0.0.1:8081/ | grep -q "<title>"
+          curl -fs http://127.0.0.1:8081/api/health
+          kill %1
+
+  docker:
+    name: Docker, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q
+      - run: docker build -t ai-copper-maker .
+      - run: |
+          docker run -d --name app --network host ai-copper-maker
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:8081/api/version && break; sleep 0.5; done
+          curl -fs http://127.0.0.1:8081/api/lsp/status || { docker logs app; exit 1; }
+
+  windows-installer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
+      - run: windows-installer/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AI-Copper-Maker-Setup
+          path: windows-installer/dist/*.exe

@@ -15,7 +15,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-import main
+import lsp
 
 
 def _frame(obj):
@@ -24,7 +24,7 @@ def _frame(obj):
 
 
 def _all_required():
-    return {b for s in main.LSP_BUILTINS.values() for b in main._lsp_requires(s)}
+    return {b for s in lsp.LSP_BUILTINS.values() for b in lsp._lsp_requires(s)}
 
 
 class _FakeStdin:
@@ -79,13 +79,13 @@ class _FakeProc:
 
 class LspStatusSemanticsTests(unittest.TestCase):
     def setUp(self):
-        main._lsp_clients.clear()
-        main._lsp_last_errors.clear()
-        main._lsp_verified.clear()
+        lsp._lsp_clients.clear()
+        lsp._lsp_last_errors.clear()
+        lsp._lsp_verified.clear()
 
     def _status(self, present):
         with patch("shutil.which", side_effect=lambda b: b in present):
-            return asyncio.run(main.lsp_status())
+            return asyncio.run(lsp.lsp_status())
 
     def test_everything_missing_reports_missing_with_reasons(self):
         d = self._status(set())
@@ -134,9 +134,9 @@ class LspStatusSemanticsTests(unittest.TestCase):
 
         with patch("shutil.which", side_effect=lambda b: b in present), \
              patch("asyncio.create_subprocess_exec", side_effect=boom):
-            client = asyncio.run(main._lsp_client_for(".ts"))
+            client = asyncio.run(lsp._lsp_client_for(".ts"))
         self.assertIsNone(client)
-        self.assertIn("OSError", main._lsp_last_errors["typescript"])
+        self.assertIn("OSError", lsp._lsp_last_errors["typescript"])
         d = self._status(present)
         ts = next(s for s in d["servers"] if s["name"] == "typescript")
         self.assertEqual(ts["state"], "error")
@@ -145,7 +145,7 @@ class LspStatusSemanticsTests(unittest.TestCase):
 
     def test_verified_client_makes_reason_say_so(self):
         present = _all_required()
-        main._lsp_verified["python"] = 123.0
+        lsp._lsp_verified["python"] = 123.0
         d = self._status(present)
         py = next(s for s in d["servers"] if s["name"] == "python")
         self.assertEqual(py["state"], "available")
@@ -160,14 +160,14 @@ class LspHandshakeTests(unittest.TestCase):
     def _run(self, stream, present=None, timeout=2.0, hang=False):
         if present is None:
             present = _all_required()
-        spec = main.LSP_BUILTINS["python"]
+        spec = lsp.LSP_BUILTINS["python"]
         proc = _FakeProc(stream, hang=hang)
 
         async def spawn(*cmd, **_kw):
             return proc
 
         with patch("shutil.which", side_effect=lambda b: b in present):
-            return asyncio.run(main._lsp_handshake(spec, timeout=timeout, spawn=spawn)), proc
+            return asyncio.run(lsp._lsp_handshake(spec, timeout=timeout, spawn=spawn)), proc
 
     def test_full_lifecycle_passes(self):
         stream = _frame({"jsonrpc": "2.0", "id": 1, "result": {"capabilities": {}}}) + \
@@ -202,17 +202,17 @@ class LspHandshakeTests(unittest.TestCase):
 
 class LspCheckEndpointTests(unittest.TestCase):
     def setUp(self):
-        main._lsp_clients.clear()
-        main._lsp_last_errors.clear()
+        lsp._lsp_clients.clear()
+        lsp._lsp_last_errors.clear()
 
     def test_unknown_server_rejected(self):
-        d = asyncio.run(main.lsp_check(main.LspCheckRequest(servers=["nope"])))
+        d = asyncio.run(lsp.lsp_check(lsp.LspCheckRequest(servers=["nope"])))
         self.assertFalse(d["ok"])
         self.assertIn("unknown server", d["servers"][0]["error"])
 
     def test_missing_binary_reported_without_spawn(self):
         with patch("shutil.which", return_value=None):
-            d = asyncio.run(main.lsp_check(main.LspCheckRequest(servers=["python"])))
+            d = asyncio.run(lsp.lsp_check(lsp.LspCheckRequest(servers=["python"])))
         self.assertFalse(d["ok"])
         self.assertIn("not installed", d["servers"][0]["error"])
         self.assertNotIn("ms", d["servers"][0])  # never even tried to start
@@ -226,7 +226,7 @@ class LspCheckEndpointTests(unittest.TestCase):
 
         with patch("shutil.which", side_effect=lambda b: b in _all_required()), \
              patch("asyncio.create_subprocess_exec", side_effect=spawn):
-            d = asyncio.run(main.lsp_check(main.LspCheckRequest(servers=["python"])))
+            d = asyncio.run(lsp.lsp_check(lsp.LspCheckRequest(servers=["python"])))
         self.assertTrue(d["ok"])
         self.assertTrue(d["servers"][0]["ok"])
         self.assertGreaterEqual(d["servers"][0]["ms"], 0)
