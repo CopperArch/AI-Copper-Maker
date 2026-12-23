@@ -207,10 +207,12 @@ It is an ORIGINAL GAME in the same genre as {req.app_name}, for people who enjoy
   index.html in a browser. No modules, no build step, no game engine to download.
 - Draw on a <canvas>, scaled to the window without blurring. Use a
   fixed time step, so that the speed is the same on every screen.
+- The player and everything else start on free ground, never inside a wall or a building: check it against the same
+  function that decides what is solid.
 - Title screen, pause, game over, high score kept in localStorage, keyboard and gamepad.
 - Draw all graphics in code and make all sounds and music with Web Audio.
-- For anything the person adds themselves, load assets/<name>.png or .wav when it
-  exists and fall back to the drawn version when it does not.
+- There are no picture or sound files, so use no Image, drawImage of a file, or Audio.
+  Every car, person, building and item has a draw function made of several shapes and colours.
 """
         if req.game_rules:
             version_guidance += f"""
@@ -218,7 +220,7 @@ ABOUT THE GENRE (how {req.app_name} is played; learn from it, do not copy its co
 {req.game_rules}
 """
 
-    includes = """- package.json, main.js, preload.js, index.html, config.js and the game's own scripts
+    includes = """- package.json, main.js, preload.js, index.html, config.js and game.js with the whole game
 - README.md with the controls and how to start it""" if req.platform == "game" else """- package.json with all dependencies
 - App.js / App.tsx entry point
 - All screen components

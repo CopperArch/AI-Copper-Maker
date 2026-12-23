@@ -23,6 +23,7 @@ router = APIRouter()
 
 PATIENCE = 3  # rounds of repairs in a row that may solve nothing before giving up
 MOST_CODE = 36_000  # characters of code sent along with one repair request
+LONG_FILE = 6_000  # characters from which only the changed lines are asked for
 
 _NODE_MODULES = set("assert async_hooks buffer child_process cluster console constants crypto dgram dns domain events fs http http2 https "
                     "inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers "
@@ -132,7 +133,24 @@ def tidy(files: dict[str, str]) -> list[str]:
 
 
 def _main_script(files: dict[str, str]) -> str:
-    return max(_page_scripts(files) or [n for n in files if n.endswith(_SCRIPTS)] or list(files), key=lambda n: len(files[n]))
+    """The file with the game in it, which some models write into the page itself."""
+    scripts = _page_scripts(files) or [n for n in files if n.endswith(_SCRIPTS)] or list(files)
+    page = ["index.html"] if "index.html" in files else []
+    return max(scripts + page, key=lambda n: (bool(re.search(r"requestAnimationFrame|getContext", files[n])), n in scripts, len(files[n])))
+
+
+def _missing_pictures(files: dict[str, str]) -> list[tuple[str, str]]:
+    """Pictures the game draws though nobody made them: the browser then draws nothing and says nothing."""
+    problems = []
+    for name in {*_page_scripts(files), "index.html"} & set(files):
+        code = files[name]
+        if "drawImage" not in code or "new Image" not in code or re.search(r"\.complete\b|naturalWidth|onerror", code):
+            continue
+        gone = sorted({f for f in re.findall(r"""['"`]([^'"`\n:]+\.(?:png|jpe?g|gif|webp|svg))['"`]""", code) if posixpath.normpath(f) not in files})
+        if gone or not re.search(r"\.src\s*=", code):
+            problems.append((name, f"draws pictures that do not exist ({', '.join(gone[:6]) or 'new Image() without a src'}), so nothing shows: "
+                             "take out every Image and drawImage, and draw each thing with functions of its own that use fillRect, arc, paths and colours"))
+    return problems
 
 
 def _missing_in_game(files: dict[str, str]) -> list[str]:
@@ -214,6 +232,7 @@ def _game_problems(files: dict[str, str]) -> list[tuple[str, str]]:
         return []
     problems = [(name, "is loaded in a plain <script> tag, where require and import do not work") for name in scripts
                 if re.search(r"^\s*import\b(?!\s*\()|\brequire\s*\(", files[name], re.M)]
+    problems += _missing_pictures(files)
     missing = _missing_in_game(files)
     return problems + ([(_main_script(files), "the game still has to get " + ", ".join(missing))] if missing else [])
 
@@ -274,8 +293,8 @@ def _target(files: dict[str, str], name: str, what: str) -> str:
     return "package.json" if "which package.json does not list" in what else name
 
 
-def _repair_prompt(app_name: str, files: dict[str, str], target: str, problems: list[str], rules: str) -> str:
-    """Asks for one file. Small models lose the thread, and the format, when they have to write several.
+def _repair_prompt(app_name: str, files: dict[str, str], target: str, problems: list[str], rules: str, changes: bool = False) -> str:
+    """Asks for one file, or for the changes to it. Small models lose the thread, and the format, when they have to write several.
     What stays the same comes first, so that a local model need not read it again for the next file."""
     shown, size = [], 0
     for name in sorted(files, key=lambda n: (n != target, n.endswith(".md"), len(files[n]))):
@@ -283,15 +302,37 @@ def _repair_prompt(app_name: str, files: dict[str, str], target: str, problems: 
             shown.append(name)
             size += len(files[name])
     code = "\n\n".join(f"{name}:\n```\n{files[name].rstrip()}\n```" for name in files if name in shown)
+    wanted = f"""Write {target} from its first line to its last, with all of that solved and everything that works kept. It has to work together with the other files as they are.
+Answer with one code block that holds {target}, and nothing else: no explanation and no other files."""
+    if changes:
+        wanted = f"""Change as few lines as you can: often one or two are enough. Do not repeat code that stays the same.
+Answer only with the changes to {target}, each one in this form, and nothing else:
+<<<<<<< SEARCH
+one to five lines of {target}, copied exactly, that occur only once in it
+=======
+the lines to put in their place
+>>>>>>> REPLACE"""
     return f"""These are the files of the project "{app_name}":
 
 {code}
 {rules}
-{target} has to be {"written again" if target in files else "added"}, because:
+{target} has to be {"changed" if changes else "written again" if target in files else "added"}, because:
 {chr(10).join("- " + p for p in problems)}
 
-Write {target} from its first line to its last, with all of that solved and everything that works kept. It has to work together with the other files as they are.
-Answer with one code block that holds {target}, and nothing else: no explanation and no other files."""
+{wanted}"""
+
+
+def _changed(answer: str, old: str) -> str | None:
+    """The file with the changes in the answer made; None when one of them does not fit."""
+    changes = re.findall(r"^<{5,} ?SEARCH[^\n]*\n(.*?)^={5,}[ \t]*\n(.*?)^>{5,} ?REPLACE", answer, re.S | re.M)
+    for search, new in changes:
+        # Models get the spaces around lines wrong
+        lines = [r"[ \t]*" + re.escape(line.strip()) + r"[ \t]*" for line in search.strip("\n").split("\n")]
+        found = list(re.finditer("^" + r"\n".join(lines) + "$", old, re.M)) if search.strip() else []
+        if len(found) != 1:
+            return None
+        old = old[:found[0].start()] + new.rstrip("\n") + old[found[0].end():]
+    return old if changes else None
 
 
 def _one_file(answer: str, target: str) -> str | None:
@@ -393,13 +434,15 @@ async def repair_project(req: RepairRequest):
                     break
                 answer = ""
                 yield {"type": "file", "name": target}
-                async for event in _ask(req.model, _repair_prompt(req.app_name, files, target, reasons, rules)):
+                # the whole file after all, when changes did not help
+                changes = len(files.get(target, "")) > LONG_FILE and target not in unfinished and in_vain < PATIENCE - 1
+                async for event in _ask(req.model, _repair_prompt(req.app_name, files, target, reasons, rules, changes)):
                     if event["type"] == "error":
                         failure = [("The model", event["text"])]
                         break
                     yield event
                     answer += event.get("text", "")
-                text = _one_file(answer, target)
+                text = (_changed(answer, files[target]) if changes else None) or _one_file(answer, target)
                 if await asyncio.to_thread(_better, files, target, text):
                     files[target] = text
                     unfinished.discard(target)
