@@ -18,6 +18,7 @@ import code_runner
 import core
 import file_history
 import files_api
+import repo_map
 import search_api
 import skills
 from http_util import http_client, PROBE_TIMEOUT
@@ -227,6 +228,21 @@ TOOLS = [
                     "replace_all": {"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false)."}
                 },
                 "required": ["path", "old_string", "new_string"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "code_map",
+            "description": "Get an overview of a code base: its most important files, best first, and the functions and classes each defines with line numbers. Start here when you do not know a project yet; then read or grep the files that matter.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "The project's folder, relative to home"},
+                    "focus": {"type": "string", "description": "Optional words about the task, e.g. 'login token', to bring related files to the top"}
+                },
+                "required": ["path"]
             }
         }
     },
@@ -677,6 +693,15 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
                 if s.get("name", "").strip().lower() == skill_name:
                     return f"Skill '{s['name']}': {s.get('instructions', '')}"
             return f"No skill named '{args.get('name', '')}' found."
+
+        elif name == "code_map":
+            base = Path(files_api.BASE_PROJECTS).resolve()
+            target = files_api._resolve_in_base(args.get("path", ""), base)
+            if not files_api._is_path_under_wide_roots(target):
+                return "Error: Access denied"
+            if not target.is_dir():
+                return f"Directory not found: {args.get('path', '')}"
+            return await asyncio.to_thread(repo_map.code_map, target, str(args.get("focus") or ""))
 
         elif name == "grep_files":
             return await asyncio.to_thread(_tool_grep_files, args)

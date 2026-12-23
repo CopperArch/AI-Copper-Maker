@@ -1,12 +1,16 @@
 """Regression tests: each one reproduces a bug that shipped at some point."""
 import asyncio
+import contextlib
+import io
 import json
 import os
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -25,11 +29,16 @@ import code_runner
 import core
 import file_history
 import files_api
+import games
 import lsp
 import mail
 import main
 import model_library
 import ollama_model
+import project_check
+import projects
+import rea
+import repo_map
 import routines
 import skills
 import ssl
@@ -199,6 +208,25 @@ class StreamingTests(unittest.TestCase):
             {"function": {"name": "read_file", "arguments": {"path": "a.txt"}}}]}, "done": True}) + "\n"
         self._agent([body.encode()], tool=calls)
         self.assertEqual(calls, [("read_file", {"path": "a.txt"})])
+
+    def test_a_cut_off_tool_call_is_asked_for_again(self):
+        for reply in ({"content": '```tool\n{"name": "write_file", "arguments": {"path": "a.txt", "content": "one'},
+                      {"content": '```tool\n{"name": "write_file", "arguments": {"path": \n```'}):
+            calls, asked = [], []
+
+            async def fake_tool(name, args, **kwargs):
+                calls.append(name)
+                return "ok"
+            conv = [{"role": "user", "content": "hi"}]
+            with FakeServer([json.dumps({"message": reply, "done": True}).encode() + b"\n"]) as server, \
+                    patch.object(core, "OLLAMA", server.url), patch.object(agent, "execute_tool_dispatch", fake_tool):
+                events = asyncio.run(collect(agent._agent_turns("m", conv, max_turns=9), None))
+            asked = [m for m in conv if m["content"] == agent.BROKEN_CALL]
+            self.assertEqual((calls, len(asked), events[-1]["type"]), ([], 3, "done"))
+
+    def test_native_calls_that_are_cut_off_do_not_run_without_arguments(self):
+        fence = agent._native_tool_call_to_fence({"name": "write_file", "input": '{"path": "a.txt", "content": "on'})
+        self.assertEqual(agent._extract_tool_call(fence), (None, None))
 
     def test_ollama_errors_are_shown(self):
         events = self._agent([b'{"error": "model \'m\' not found"}\n'], status=404)
@@ -575,6 +603,18 @@ class ProviderTests(unittest.TestCase):
             text, usage = asyncio.run(cloud._call_openai_compatible_cloud("nanogpt", "m", [], "", "key"))
         self.assertEqual((text, usage["cost"]), ("hi", 4.0))
 
+    def test_claude_answers_are_streamed_and_not_cut_short(self):
+        events = [{"type": "message_start", "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}},
+                  {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": "hm"}},
+                  {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hel"}},
+                  {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "lo"}},
+                  {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}]
+        body = b"".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode() for e in events)
+        with FakeServer(split(body, 50, 300)) as server, patch.object(cloud, "ANTHROPIC_URL", server.url), \
+                patch.dict(cloud._anthropic_limits, {"claude-x": 64_000}):
+            text, usage = asyncio.run(cloud._call_anthropic("claude-x", [{"role": "user", "content": "hi"}], "", "key"))
+        self.assertEqual((text, usage["input_tokens"], usage["output_tokens"]), ("Hello", 10, 7))
+
     def test_server_addresses(self):
         for value, expected in {
             "": "http://127.0.0.1:11434", "0.0.0.0": "http://127.0.0.1:11434",
@@ -584,6 +624,178 @@ class ProviderTests(unittest.TestCase):
         }.items():
             with patch.dict(os.environ, {"OLLAMA_HOST": value}):
                 self.assertEqual(http_util.server_url("OLLAMA_HOST", 11434), expected)
+
+
+class ProjectCheckTests(unittest.TestCase):
+    """Finding and repairing what is broken in a generated project, and the map of a code base."""
+
+    GAME = """=== FILE: package.json ===
+{"main": "main.js", "devDependencies": {"electron": "latest"}}
+=== END FILE ===
+=== FILE: main.js ===
+const { app } = require('electron');
+require('left-pad');
+=== END FILE ===
+=== FILE: index.html ===
+<script src="game.js"></script><script src="https://example.com/x.js"></script><script src="sound.js"></script>
+=== END FILE ===
+"""
+
+    def repair(self, content, answers, errors=()):
+        asked = []
+
+        async def answer(model, messages, timeout=600):
+            asked.append(messages[-1]["content"])
+            line = json.dumps({"message": {"content": answers.pop(0)}, "done": True}).encode() + b"\n"
+            yield line[:7]  # as a real stream does, stop anywhere
+            yield line[7:]
+        with patch.object(cloud, "_stream_chat_ndjson", answer):
+            r = TestClient(main.app, base_url="http://127.0.0.1").post("/api/project/repair", json={
+                "model": "m", "app_name": "Pong", "content": content, "errors": list(errors)})
+        return [json.loads(line) for line in r.text.splitlines()][-1], asked
+
+    def test_missing_files_packages_and_unfinished_files_are_found(self):
+        files, unfinished = project_check.read_files(self.GAME + "=== FILE: game.js ===\nfunction go() {\n")
+        found = project_check.find_problems(files, unfinished)
+        self.assertEqual([name for name, _ in found], ["game.js", "main.js", "index.html"])
+        self.assertIn("left-pad", found[1][1])
+        self.assertIn("sound.js", found[2][1])
+
+    def test_only_broken_files_are_sent_and_replaced(self):
+        content = self.GAME.replace("require('left-pad');\n", "") + "=== FILE: game.js ===\nlet a = 1;\n=== END FILE ===\n"
+        result, asked = self.repair(content, ["=== FILE: sound.js ===\nlet s = 2;\n=== END FILE ===\n=== FILE: ../../evil.js ===\nx\n=== END FILE ==="])
+        self.assertEqual((result["fixed"], result["problems"]), (["sound.js"], []))
+        self.assertNotIn("let a = 1;", asked[0])
+        self.assertEqual(set(result["files"]), {"package.json", "main.js", "index.html", "game.js", "sound.js"})
+        self.assertEqual(project_check.read_files(result["content"])[0], result["files"])
+
+    def test_a_good_project_is_left_alone(self):
+        content = "=== FILE: a.json ===\n{}\n=== END FILE ==="
+        result, asked = self.repair(content, [])
+        self.assertEqual((asked, result["content"], result["problems"]), ([], content, []))
+
+    def test_a_repair_that_makes_it_worse_is_refused(self):
+        content = "=== FILE: a.json ===\n{\"speed\": 1}\n=== END FILE ==="
+        result, asked = self.repair(content, ["=== FILE: a.json ===\n{\n=== END FILE ==="], ["speed is not defined"])
+        self.assertIn("speed is not defined", asked[0])
+        self.assertEqual((result["files"]["a.json"], result["problems"]), ('{"speed": 1}\n', ["speed is not defined"]))
+
+    def test_the_map_puts_the_most_used_file_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, text in {"zcore.py": "def load_settings():\n    pass\n", "a.py": "import zcore\nzcore.load_settings()\n", "b.py": "from zcore import load_settings\n",
+                               "pay.js": "export function sendInvoice(to) {}\n", "node_modules/x.js": "function hidden() {}"}.items():
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_text(text)
+            overview = repo_map.code_map(root)
+            self.assertTrue(overview.startswith("zcore.py\n  1: def load_settings():"), overview)
+            self.assertNotIn("hidden", overview)
+            self.assertTrue(repo_map.code_map(root, "invoice").startswith("pay.js"))
+
+
+class RecreateTests(unittest.TestCase):
+    """Reading an app's code and recreating a game, without the network."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        for target, name, value in ((core, "load_config", lambda: {"save_dir": str(self.home)}),
+                                    (files_api, "_wide_scan_roots", lambda: [self.home])):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = TestClient(main.app, base_url="http://127.0.0.1")
+
+    def archive(self, **files):
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as t:
+            for path, text in files.items():
+                entry = tarfile.TarInfo("top/" + path.replace("__", "/") + ".yaml")
+                entry.size = len(text)
+                t.addfile(entry, io.BytesIO(text.encode()))
+        return out.getvalue()
+
+    def test_remakes_are_matched_and_ranked(self):
+        listed = games._read_list(self.archive(
+            originals__p="- name: Pac-Man\n  names: [Puck Man]\n  external: {wikipedia: Pac-Man}\n- name: Pac-Land\n",
+            games__a="- {name: Alike, originals: [Pac-Man], type: similar, status: playable, repo: 'https://github.com/a/a'}\n"
+                     "- {name: Broken, originals: [Pac-Man], type: remake, status: unplayable}\n"
+                     "- {name: Exact, originals: [Pac-Man], type: remake, status: playable, repo: 'https://github.com/a/b'}\n"
+                     "- {name: Editor, originals: [Pac-Man], type: tool, status: N/A}\n"
+                     "- {name: Other, originals: [Pac-Land], type: remake, status: playable}\n"))
+        for name in ("pac man", "Puck Man"):
+            original, remakes = games._match(listed, name)
+            self.assertEqual(original["wikipedia"], "Pac-Man")
+            self.assertEqual([g["name"] for g in remakes], ["Exact", "Alike", "Broken"])
+        self.assertEqual(games._match(listed, "Tetris"), (None, []))
+
+    def test_only_github_projects_are_downloaded(self):
+        (self.home / "taken").mkdir()
+        for repo, status in (("https://evil.example/a/b", 422), ("https://github.com/a/..", 422),
+                             ("https://github.com/a/b/../../c", 422), ("https://github.com/a/taken", 409)):
+            self.assertEqual(self.client.post("/api/games/download", json={"repo": repo}).status_code, status, repo)
+
+    def test_game_prompt_has_the_rules(self):
+        prompts = []
+
+        def stream(model, messages, timeout):
+            prompts.append(messages[-1]["content"])
+            return iter(())
+        with patch.object(projects.cloud, "_stream_chat_ndjson", stream):
+            for platform in ("game", "desktop"):
+                self.client.post("/api/generate", json={"model": "m", "app_name": "Pong", "platform": platform,
+                                                        "game_rules": "First to 11 wins."})
+        self.assertIn("First to 11 wins.", prompts[0])
+        self.assertIn("electron", prompts[0])
+        self.assertNotIn("All screen components", prompts[0])
+        self.assertNotIn("First to 11 wins.", prompts[1])
+        self.assertIn("All screen components", prompts[1])
+
+    def decompile(self, classes, **answers):
+        apk = self.home / "app.apk"
+        with zipfile.ZipFile(apk, "w") as z:
+            z.writestr("lib/arm64-v8a/libflutter.so", "")
+
+        class Rea:
+            async def call(self, tool, **a):
+                if tool == "search_android_classes":
+                    return {"matches": classes if a["query"] == "com.maker" else []}
+                if tool == "inspect_android_class":
+                    return {"fields": [{"name": "score", "reported_type": "int"}],
+                            "methods": [{"name": "play", "overload_index": 0, "reported_signature": "play(): void"},
+                                        {"name": "lost", "overload_index": 0, "reported_signature": "lost(): void"}]}
+                if a["method_name"] == "lost":
+                    raise ValueError("no")
+                return {"source": {"text": "    void play() {\r\n    }"}}
+
+        @contextlib.asynccontextmanager
+        async def session():
+            yield Rea()
+        with patch.object(rea, "_session", session), patch.object(rea, "installed", lambda: True):
+            reply = self.client.post("/api/rea/decompile", json={"path": str(apk), "package": "com.maker.app"})
+        return json.loads(reply.text.splitlines()[-1])
+
+    def test_decompiled_code_stays_in_its_folder(self):
+        done = self.decompile(["com.maker.a", "com.maker.A", "com.maker.R$id", "com.maker./../../../../evil", "com.maker.GameScreen"])
+        self.assertEqual((done["read"], done["total"], done["made_with"]), (4, 4, "Flutter"))
+        folder = self.home / "decompiled" / "com.maker.app"
+        files = [f for f in self.home.rglob("*") if f.is_file() and f.name != "app.apk"]
+        self.assertEqual(len(files), 4, files)
+        self.assertTrue(all(f.is_relative_to(folder) for f in files), files)
+        self.assertTrue(done["context"].startswith("class com.maker.GameScreen {\n    int score;"), done["context"][:80])
+        self.assertIn("    void play() {\n    }", done["context"])
+        self.assertIn("// lost(): void: could not be read", done["context"])
+
+    def test_a_damaged_download_is_refused(self):
+        async def fetch(sha256):
+            transport = httpx.MockTransport(lambda request: httpx.Response(200, content=b"data"))
+            async with httpx.AsyncClient(transport=transport) as client:
+                return [share async for share in rea._download(client, "http://x/f", sha256, self.home / "f")]
+        with self.assertRaisesRegex(RuntimeError, "damaged"):
+            asyncio.run(fetch("0" * 64))
+        self.assertFalse((self.home / "f").exists())
+        self.assertEqual(asyncio.run(fetch("3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7"))[-1], 1)
 
 
 class CalendarTests(unittest.TestCase):

@@ -6,6 +6,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import httpx
 from fastapi import HTTPException
 
 import agent
@@ -625,6 +626,26 @@ def _usage_with_cost(provider: str, model: str, input_tokens: int, output_tokens
     }
 
 
+ANTHROPIC_URL = "https://api.anthropic.com"
+ANSWER_TIMEOUT = 600  # a whole project in one answer takes minutes
+_anthropic_limits: dict[str, int] = {}
+
+
+async def _anthropic_max_tokens(client, model: str, headers: dict) -> int:
+    """The longest answer to ask for. Claude needs to be told one, refuses
+    more than the model can give, and cuts the answer off at less."""
+    if model not in _anthropic_limits:
+        try:
+            r = await client.get(f"{ANTHROPIC_URL}/v1/models/{model}", headers=headers, timeout=10)
+            limit = r.json().get("max_tokens") if r.status_code == 200 else None
+        except (httpx.HTTPError, ValueError):
+            limit = None
+        if not limit:
+            return 4096  # every model allows this
+        _anthropic_limits[model] = min(limit, 64_000)
+    return _anthropic_limits[model]
+
+
 async def _call_anthropic(model: str, messages: list, system: str, api_key: str) -> tuple[str, dict]:
     # Prompt caching (the single biggest paid-model saver): the system prompt
     # (which here includes the whole tool instruction sheet — thousands of
@@ -645,27 +666,35 @@ async def _call_anthropic(model: str, messages: list, system: str, api_key: str)
                 cloud_msgs[i] = {"role": m["role"], "content": [
                     {"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}
                 ]}
-    async with http_client(timeout=120) as client:
-        r = await client.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-            json={
-                "model": model, "max_tokens": 4096, "system": system_blocks,
-                "messages": cloud_msgs,
-            },
-        )
-        if r.status_code != 200:
-            return f"Anthropic API error ({r.status_code}): {r.text[:500]}", {}
-        data = r.json()
-        u = data.get("usage", {})
-        usage = _usage_with_cost(
-            "anthropic", model,
-            input_tokens=u.get("input_tokens", 0),
-            output_tokens=u.get("output_tokens", 0),
-            cached_tokens=u.get("cache_read_input_tokens", 0),
-            cache_write_tokens=u.get("cache_creation_input_tokens", 0),
-        )
-        return "".join(b.get("text", "") for b in data.get("content", [])), usage
+    headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    text, u, why = [], {}, ""
+    async with http_client(timeout=ANSWER_TIMEOUT) as client:
+        body = {"model": model, "max_tokens": await _anthropic_max_tokens(client, model, headers),
+                "system": system_blocks, "messages": cloud_msgs, "stream": True}
+        # Streamed, because a long answer would outlast an idle connection.
+        async with client.stream("POST", f"{ANTHROPIC_URL}/v1/messages", headers=headers, json=body) as r:
+            if r.status_code != 200:
+                return f"Anthropic API error ({r.status_code}): {(await r.aread()).decode(errors='replace')[:500]}", {}
+            async for line in iter_lines(r):
+                if not line.startswith("data:"):
+                    continue
+                event = json.loads(line[5:])
+                if event["type"] == "error":
+                    raise RuntimeError(f"Anthropic API error: {event['error'].get('message')}")
+                if event["type"] == "content_block_delta":
+                    text.append(event["delta"].get("text", ""))
+                # message_start has the counts so far, message_delta the final ones
+                u.update({k: v for k, v in (event.get("usage") or (event.get("message") or {}).get("usage") or {}).items() if v is not None})
+                why = (event.get("delta") or {}).get("stop_reason") or why
+    if not any(text):
+        raise RuntimeError(f"Claude returned no answer ({why or 'no reason given'})")
+    return "".join(text), _usage_with_cost(
+        "anthropic", model,
+        input_tokens=u.get("input_tokens", 0),
+        output_tokens=u.get("output_tokens", 0),
+        cached_tokens=u.get("cache_read_input_tokens", 0),
+        cache_write_tokens=u.get("cache_creation_input_tokens", 0),
+    )
 
 
 async def _call_openai(model: str, messages: list, system: str, api_key: str) -> tuple[str, dict]:
@@ -673,7 +702,7 @@ async def _call_openai(model: str, messages: list, system: str, api_key: str) ->
     # stable prefix (system first — which is already how we send it), so there
     # is nothing to opt into; the response reports how many tokens hit the
     # cache and they bill at the discounted rate automatically.
-    async with http_client(timeout=120) as client:
+    async with http_client(timeout=ANSWER_TIMEOUT) as client:
         r = await client.post(
             "https://api.openai.com/v1/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "content-type": "application/json"},
@@ -700,7 +729,7 @@ async def _call_gemini(model: str, messages: list, system: str, api_key: str) ->
     # Gemini 2.x does implicit context caching server-side on stable prefixes
     # — nothing to configure; the response reports cachedContentTokenCount and
     # those tokens bill at the discounted rate.
-    async with http_client(timeout=120) as client:
+    async with http_client(timeout=ANSWER_TIMEOUT) as client:
         r = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             params={"key": api_key},
@@ -912,7 +941,7 @@ async def _call_openai_compatible_cloud(provider: str, model: str, messages: lis
         # oversubscribed upstream pool and 429 under load fairly routinely —
         # that's almost always transient congestion, not this account's own
         # rate limit, so retry with backoff before giving up on this model.
-        async with http_client(timeout=120) as client:
+        async with http_client(timeout=ANSWER_TIMEOUT) as client:
             for attempt in range(max_attempts):
                 r = await client.post(
                     f"{base_url}/chat/completions",

@@ -1,0 +1,28 @@
+# A tag such as v1.4.0 becomes a release, with the Windows setup file attached
+# and the README's "What's New" section for that version as its text.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: The tag has to match the version in the README
+        run: head -n 1 README.md | grep -qx "# AI Copper Maker REV ${GITHUB_REF_NAME#v}"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
+      - run: windows-installer/build.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="## REV ${GITHUB_REF_NAME#v} " 'index($0, v) == 1 {on=1; next} on && /^---$/ {exit} on' README.md > notes.md
+          test -s notes.md
+          gh release create "$GITHUB_REF_NAME" windows-installer/dist/*.exe --title "AI Copper Maker ${GITHUB_REF_NAME#v}" --notes-file notes.md

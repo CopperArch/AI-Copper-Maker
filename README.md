@@ -1,4 +1,4 @@
-# AI Copper Maker REV 1.3.4
+# AI Copper Maker REV 1.4.0
 
 <p align="center"><img src="frontend/assets/logo.png" alt="AI Copper Maker" width="640"></p>
 
@@ -12,14 +12,26 @@ Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) — free to u
 
 ---
 
-## Since REV 1.3.4
+## REV 1.4.0 (v1.4.0) — What's New
 
+### Building apps and games
+- **Projects are checked before you run them** — a generated project is searched for code that does not parse, missing files, packages nobody listed, and files the model did not finish. The model then repairs just those files. A repair that would make a file worse is not taken over.
+- **Games are played first** — a generated game runs for a few seconds in a sealed frame, with keys pressed. Crashes, a blank screen or a hang go back to the model to fix.
+- **Recreate a game** — choose *Game* in Generate Project and enter the original's name. The app looks up how it is played on Wikipedia and lists open-source remakes you can download and build on. Rules, controls, speed and feel follow the original; its artwork, music and characters are not copied. How close it gets depends on the model you use.
+- **Read how an Android app works** — the App Analyzer can take an `.apk` apart with [REA](https://github.com/morluto/rea) and [JADX](https://github.com/skylot/jadx) and give the model its real code. Apps made with Flutter, Unity or React Native keep their code in a form this cannot read.
+
+### Agent
+- **`code_map`** — an overview of a project's most important files and what they define, best first, so the agent starts in the right place.
 - **`/undo` and `/redo`** — take back everything the agent wrote or edited for your last request, or put it back. Files you changed since are left alone. Changes made by shell commands are not covered.
 - **`/plan`** — the agent looks around and proposes a plan, but cannot change anything until you turn plan mode off.
 - **Project instructions** — an `AGENTS.md` or `CLAUDE.md` in your project is read by the agent automatically.
+- **Cut-off tool calls** are asked for again, where the agent used to stop.
+- **Claude models** can give their full-length answers. They were cut off at 4,096 tokens, too short for a whole project.
+
+### Everything else
 - **Faster** — the server starts in under half the time, and the Ollama model you select stays loaded until you select another one or close the app, instead of being loaded again between messages.
 - **ARM64** — runs on ARM64 Linux and Windows as well as x86-64, Docker image included.
-- **Fixes** — lost chat messages, broken streaming, code runs that never timed out, and installer faults.
+- **Fixes** — lost chat messages, broken streaming, code runs that never timed out, and faults in the Linux, Mac and Windows installers.
 
 ---
 
@@ -202,3 +214,9 @@ The build stages only `git`-tracked files plus the Windows launcher scripts, so 
 - Linux or Windows, x86-64 or ARM64 (tested on all four), or macOS
 - Python 3.11+
 - Ollama (with your preferred models; `nomic-embed-text` for semantic search)
+
+## Credits
+
+- [REA](https://github.com/morluto/rea) (MIT) and [JADX](https://github.com/skylot/jadx) (Apache 2.0) read Android apps. They are downloaded when you first use them.
+- The list of open-source game remakes comes from [osgameclones](https://github.com/opengaming/osgameclones) (CC BY 4.0), and game descriptions from Wikipedia (CC BY-SA 4.0).
+- The code map follows the idea of [Aider](https://aider.chat/docs/repomap.html)'s repository map.

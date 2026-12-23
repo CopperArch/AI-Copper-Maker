@@ -32,6 +32,7 @@ class GenerateRequest(BaseModel):
     app_name: str
     platform: str = "react-native"
     features: list[str] = []
+    game_rules: str = ""
 
 class SaveProjectRequest(BaseModel):
     app_name: str
@@ -170,7 +171,7 @@ on npm — prefer something already bundled with Expo over inventing a new
 dependency you're not sure is real.
 """
 
-    if req.platform == "desktop":
+    if req.platform in ("desktop", "game"):
         version_guidance = """
 This is a CROSS-PLATFORM DESKTOP app for Linux, Windows and macOS, built
 with Electron. Requirements:
@@ -192,6 +193,36 @@ with Electron. Requirements:
 No server, no network requirement — everything works offline after install.
 """
 
+    if req.platform == "game":
+        version_guidance += f"""
+It is a GAME that has to play exactly like the original {req.app_name}:
+- Same rules, controls, scoring, speeds, timing, level layout, difficulty curve,
+  lives and win/lose conditions. Work with the original's real numbers. Where you
+  are not certain of one, put it in config.js with a comment saying so.
+- index.html loads the game with plain <script> tags, so it also runs by opening
+  index.html in a browser. No modules, no build step, no game engine to download.
+- Draw on a <canvas> at the original's resolution, scaled up without blurring. Use a
+  fixed time step, so that the speed is the same on every screen.
+- Title screen, pause, game over, high score kept in localStorage, keyboard and gamepad.
+- Draw all graphics in code and make all sounds with Web Audio. Do not copy the
+  original's artwork, music, characters' names or logo: they belong to its makers.
+- For anything the person adds themselves, load assets/<name>.png or .wav when it
+  exists and fall back to the drawn version when it does not.
+"""
+        if req.game_rules:
+            version_guidance += f"""
+HOW THE ORIGINAL IS PLAYED (from Wikipedia; trust this over your memory):
+{req.game_rules}
+"""
+
+    includes = """- package.json, main.js, preload.js, index.html, config.js and the game's own scripts
+- README.md with the controls and how to start it""" if req.platform == "game" else """- package.json with all dependencies
+- App.js / App.tsx entry point
+- All screen components
+- Navigation setup
+- Any required API service files
+- README.md with setup instructions"""
+
     prompt = f"""Generate a complete, ready-to-run {req.platform} project for: {req.app_name}
 
 Required features:
@@ -203,12 +234,7 @@ Output the complete project as a series of files. For each file use this format:
 === END FILE ===
 
 Include:
-- package.json with all dependencies
-- App.js / App.tsx entry point
-- All screen components
-- Navigation setup
-- Any required API service files
-- README.md with setup instructions
+{includes}
 - A small, visible "Powered by AI Copper Maker" credit with the link
   https://github.com/CopperArch/AI-Copper-Maker somewhere sensible in the app's UI
   (e.g. a Settings or About screen footer) — not intrusive, just present.
@@ -584,7 +610,7 @@ async def list_saved_projects():
         return {"projects": []}
     projects = []
     for entry in files_api._safe_iterdir(base):
-        if entry.is_dir() and entry.name not in files_api.NOISE_DIRS and entry.name not in ("uploads", apk.APK_UPLOAD_DIR_NAME):
+        if entry.is_dir() and entry.name not in files_api.NOISE_DIRS and entry.name not in ("uploads", "decompiled", apk.APK_UPLOAD_DIR_NAME):
             st = files_api._safe_stat(entry)
             projects.append({"name": entry.name, "modified": st.st_mtime if st else 0})
     projects.sort(key=lambda p: p["modified"], reverse=True)

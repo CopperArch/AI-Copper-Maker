@@ -100,9 +100,7 @@ async def health():
             up(client, f"{core.LLAMA_CPP}/v1/models"), up(client, f"{core.AIRLLM}/health"))
     return {"status": "ok", "ollama": ollama, "lmstudio": lmstudio, "llama_cpp": llama_cpp, "airllm": airllm}
 
-# No formal release process (no GitHub Releases/tags exist for this repo —
-# see the note on /api/update/check below) — bump this by hand alongside the
-# README's own "v0.2" heading whenever a notable batch of changes lands.
+# Releases are tags; between two of them this names the commit as well.
 def _app_version() -> str:
     try:
         r = subprocess.run(["git", "describe", "--tags", "--always", "--dirty"],
@@ -140,10 +138,7 @@ def _no_git_repo_message() -> str:
 
 @router.get("/api/update/check")
 async def check_for_update():
-    """No GitHub Releases exist for this repo yet (checked: no tags at all),
-    so this compares against the remote branch's actual latest commit rather
-    than a formal release — functionally the same "is there something newer"
-    notification without requiring a release process to be set up first."""
+    """Compares with the newest commit on GitHub's master, not with releases."""
     if not (core.REPO_DIR / ".git").exists():
         return {"update_available": False, "error": _no_git_repo_message()}
     try:

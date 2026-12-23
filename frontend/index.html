@@ -295,7 +295,7 @@
           </div>
           <div class="field">
             <label>Platform</label>
-            <select id="gen-platform">
+            <select id="gen-platform" onchange="document.getElementById('game-field').hidden = this.value !== 'game'">
               <optgroup label="📱 Mobile (iOS / Android)">
                 <option value="react-native">React Native (Expo)</option>
                 <option value="flutter">Flutter</option>
@@ -304,7 +304,14 @@
               <optgroup label="🖥️ Desktop (Linux / Windows / macOS)">
                 <option value="desktop">Cross-Platform Desktop App (Electron)</option>
               </optgroup>
+              <optgroup label="🎮 Games">
+                <option value="game">Recreate a Game (desktop and browser)</option>
+              </optgroup>
             </select>
+          </div>
+          <div class="field" id="game-field" hidden>
+            <button class="btn btn-secondary btn-full btn-sm" id="find-game-btn" onclick="findGame()">🕹 Find remakes and rules of this game</button>
+            <div id="game-results" style="font-size:12px;color:var(--muted);margin-top:6px">Enter the game's name above. An open-source remake is the closest match there is; if none suits you, Generate Code writes a new one from the game's rules.</div>
           </div>
           <div class="field">
             <label>Features</label>
@@ -860,6 +867,7 @@
 <script src="js/chat.js"></script>
 <script src="js/commands.js"></script>
 <script src="js/sending.js"></script>
+<script src="js/try-page.js"></script>
 <script src="js/projects.js"></script>
 <script src="js/models.js"></script>
 <script src="js/ui.js"></script>

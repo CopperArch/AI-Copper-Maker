@@ -93,7 +93,10 @@ if ! command -v ollama &>/dev/null; then
     # publish one) and `--noconfirm` installs it with no chance to review the
     # PKGBUILD first, so AUR is only used as a last-resort fallback if the
     # official installer itself fails, not tried ahead of it.
-    curl -fsSL https://ollama.com/install.sh | sh || {
+    # On a Mac its last step opens the new app by name, which fails until macOS
+    # has noticed the app; step 2 below opens it by its path instead.
+    curl -fsSL https://ollama.com/install.sh | OLLAMA_NO_START=1 sh || {
+        [ "$(uname -s)" = "Linux" ] || error "Could not install Ollama. Install it from https://ollama.com/download, then run this script again."
         warn "Official installer failed, trying an AUR helper as a fallback..."
         if command -v yay &>/dev/null; then
             yay -S --noconfirm "$OLLAMA_PKG"
@@ -126,12 +129,17 @@ fi
 
 # ── 2. Start Ollama daemon ─────────────────────────────────────────────────────
 info "Starting Ollama daemon..."
+ollama_answers() { curl -fs -o /dev/null --max-time 2 http://127.0.0.1:11434/api/version; }
 if ! pgrep -x ollama &>/dev/null; then
-    detect_rdna4_gpu && export HSA_OVERRIDE_GFX_VERSION=11.0.2
-    nohup ollama serve > /tmp/ollama.log 2>&1 &
-    sleep 3
+    # The Mac app also starts Ollama again after a restart.
+    [ -d /Applications/Ollama.app ] && open /Applications/Ollama.app --args hidden && sleep 8
+    if ! ollama_answers; then
+        detect_rdna4_gpu && export HSA_OVERRIDE_GFX_VERSION=11.0.2
+        nohup ollama serve > /tmp/ollama.log 2>&1 &
+    fi
 fi
-success "Ollama daemon running"
+for _ in $(seq 20); do ollama_answers && break; sleep 1; done
+if ollama_answers; then success "Ollama daemon running"; else warn "Ollama does not answer yet. If it stays that way, start it with: ollama serve"; fi
 
 # ── 3. Detect hardware and recommend models ────────────────────────────────────
 info "Detecting hardware..."

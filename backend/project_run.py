@@ -170,7 +170,7 @@ async def run_project(req: ProjectRunRequest):
             return
 
         is_flutter = req.platform == "flutter"
-        is_desktop = req.platform == "desktop"
+        is_desktop = req.platform in ("desktop", "game")
         install_cmd = ["flutter", "pub", "get"] if is_flutter else ["npm", "install"]
         runtime_needed = "flutter" if is_flutter else "npm"
         if shutil.which(runtime_needed) is None:

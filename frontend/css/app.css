@@ -700,6 +700,9 @@
   }
   .generate-form h2 { font-size: 15px; font-weight: 600; }
   .generate-form .field { display: flex; flex-direction: column; gap: 4px; }
+  .field[hidden] { display: none; }
+  #game-results a { color: var(--accent2); }
+  #apk-status { overflow-wrap: anywhere; }
   .generate-form label { font-size: 12px; color: var(--muted); }
   .features-input { display: flex; gap: 6px; }
   .features-input input { flex: 1; }

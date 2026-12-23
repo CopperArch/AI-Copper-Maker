@@ -62,8 +62,59 @@ async function analyzeApkAtPath(path) {
       false, true
     );
     document.getElementById('apk-clear-link').onclick = (e) => { e.preventDefault(); clearApkContext(); };
+    offerApkCode(path, data);
   } catch (err) {
     setApkStatus(`Error: ${escHtml(err.message)}`, true);
+  }
+}
+
+// REA turns the compiled app back into readable code. It is a big download,
+// so it is only fetched when somebody asks for it.
+async function offerApkCode(path, apk) {
+  const rea = await fetch(`${API}/api/rea/status`).then(r => r.json()).catch(() => null);
+  if (!rea?.supported) return;
+  const row = document.createElement('div');
+  row.innerHTML = `<button class="btn btn-secondary btn-sm btn-full" style="margin:6px 0"></button>
+    <div>Only for apps you made, or whose licence or owner allows it.</div>`;
+  const button = row.firstElementChild;
+  button.textContent = rea.installed ? '🔬 Read the app\'s code' : '🔬 Read the app\'s code (first sets up REA, about 900 MB)';
+  button.onclick = () => readApkCode(path, apk, rea.installed, row);
+  document.getElementById('apk-status').append(row);
+}
+
+async function readApkCode(path, apk, ready, row) {
+  const context = pendingApkContext;
+  const button = row.firstElementChild, note = row.lastElementChild;
+  button.disabled = true;
+  async function run(url, body) {
+    const res = await fetch(API + url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    });
+    for await (const data of readNdjson(res)) {
+      if (data.error) throw new Error(data.error);
+      if (data.done) return data;
+      note.textContent = data.status;
+    }
+    throw new Error('Stopped before it was finished');
+  }
+  try {
+    if (!ready) await run('/api/rea/install', {});
+    const code = await run('/api/rea/decompile', { path, package: apk.package });
+    // Another app may have been picked in the meantime.
+    if (!row.isConnected) return;
+    const parts = [];
+    if (code.read) {
+      pendingApkContext = `${context}\n\nThe app's own code, decompiled:\n${code.context}`;
+      parts.push(`✓ Read ${code.read} of ${code.total} classes. Saved in ${code.folder}`);
+    } else {
+      parts.push('None of the app\'s own code could be found.');
+    }
+    if (code.made_with) parts.push(`This app was made with ${code.made_with}, which keeps most of the app's code in a form that can't be read here.`);
+    note.textContent = parts.join(' ');
+    button.remove();
+  } catch (err) {
+    note.textContent = `Error: ${err.message}`;
+    button.disabled = false;
   }
 }
 
@@ -255,11 +306,118 @@ function renderFeatureTags() {
   `).join('');
 }
 
+let foundGame = { name: '', rules: '' };
+
+async function findGame() {
+  const name = document.getElementById('gen-name').value.trim();
+  if (!name) { alert('Enter the name of the game'); return; }
+  const button = document.getElementById('find-game-btn');
+  const results = document.getElementById('game-results');
+  button.disabled = true;
+  results.textContent = 'Looking...';
+  try {
+    const res = await fetch(`${API}/api/games/find?name=${encodeURIComponent(name)}`);
+    if (!res.ok) throw new Error(await responseError(res));
+    const found = await res.json();
+    foundGame = { name, rules: found.rules?.text || '' };
+    const link = (url, text) => /^https?:/.test(url) ? `<a href="${escHtml(url)}" target="_blank" rel="noopener">${escHtml(text)}</a>` : escHtml(text);
+    const row = (game, repo, facts) => `<div style="margin:6px 0">${link(repo || game.url, game.name)}
+      ${repo && game.url !== repo && game.url ? `(${link(game.url, 'website')})` : ''}
+      ${/^https:\/\/github\.com\/[^/]+\/[^/]+\/?$/.test(repo) ? `<button class="btn btn-secondary btn-sm" data-repo="${escHtml(repo)}">Get source</button>` : ''}
+      <div>${facts.flat().filter(Boolean).map(escHtml).join(' · ')}</div></div>`;
+    const parts = [];
+    if (found.remakes.length) {
+      parts.push(`<b>Open-source remakes (${found.remakes.length} of ${found.total})</b>`,
+        ...found.remakes.map(g => row(g, g.repo, [g.type, g.status, g.langs, g.licenses,
+          g.content === 'commercial' && 'uses files of the original game'])),
+        `<div>List: ${link('https://osgameclones.com', 'Open Source Game Clones')}, CC BY 4.0</div>`);
+    }
+    if (found.github.length) {
+      parts.push('<b>Also on GitHub</b>', ...found.github.map(g => row(g, g.url, [`★ ${g.stars}`, g.langs, g.license, g.about])));
+    }
+    parts.push(found.rules
+      ? `<div>✓ Generate Code will follow the rules from ${link(found.rules.url, 'Wikipedia: ' + found.rules.title)}.</div>`
+      : '<div>No written rules were found, so Generate Code relies on the model\'s memory. Describe the game under Features.</div>');
+    parts.push(...found.problems.map(p => `<div style="color:var(--danger)">${escHtml(p)}</div>`));
+    results.innerHTML = parts.join('');
+    results.querySelectorAll('[data-repo]').forEach(b => { b.onclick = () => downloadGame(b); });
+  } catch (err) {
+    results.textContent = `Error: ${err.message}`;
+  }
+  button.disabled = false;
+}
+
+async function downloadGame(button) {
+  button.disabled = true;
+  button.textContent = 'Downloading...';
+  try {
+    const res = await fetch(`${API}/api/games/download`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ repo: button.dataset.repo }),
+    });
+    if (!res.ok) throw new Error(await responseError(res));
+    const { folder } = await res.json();
+    button.replaceWith(`✓ Saved in ${folder}. Its README says how to start it.`);
+  } catch (err) {
+    button.replaceWith(`Error: ${err.message}`);
+  }
+}
+
+// Has the server check the files, and the model fix what is broken. A game is
+// also played for a few seconds. Returns the files as they are at the end.
+async function checkProject(model, name, platform, content) {
+  const status = document.getElementById('save-project-status');
+  const say = (text, colour = 'var(--muted)') => { status.textContent = text; status.style.color = colour; };
+  const repair = async errors => {
+    const res = await fetch(`${API}/api/project/repair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, app_name: name, content, errors })
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    let result, written = 0;
+    for await (const event of readNdjson(res)) {
+      if (event.type === 'problems') { say(`Fixing ${event.problems.length} problem(s): ${event.problems.slice(0, 3).join('; ')}`); written = 0; }
+      else if (event.type === 'text') { written += event.text.length; document.getElementById('gen-btn').textContent = `Fixing... ${Math.round(written / 1000)}k`; }
+      else if (event.type === 'usage') addToWeeklyTokenUsage(event.tokens);
+      else if (event.type === 'error') throw new Error(event.text);
+      else if (event.type === 'checked') result = event;
+    }
+    if (!result) throw new Error('the check stopped early');
+    content = result.content;
+    return result;
+  };
+  try {
+    say('Checking the files...');
+    let result = await repair([]), errors = [];
+    const fixed = new Set(result.fixed);
+    if (platform === 'game' && result.files['index.html']) {
+      say('Playing the game for a few seconds...');
+      errors = await tryPage(result.files);
+      if (errors.length) {
+        result = await repair(errors);
+        result.fixed.forEach(file => fixed.add(file));
+        errors = await tryPage(result.files);
+        result.problems = result.problems.filter(p => !errors.includes(p));
+      }
+    }
+    const left = [...new Set([...result.problems.filter(p => platform !== 'game' || p.includes(': ')), ...errors])];
+    const repaired = fixed.size ? ` Repaired: ${[...fixed].join(', ')}.` : '';
+    if (left.length) say(`Still to fix: ${left.slice(0, 5).join('; ')}.${repaired} Generating again or using a larger model may help.`, 'var(--danger)');
+    else say(`\u2713 Checked, no problems found.${repaired}`, 'var(--accent)');
+  } catch (err) {
+    say(`Could not finish checking: ${err.message}`, 'var(--danger)');
+  }
+  return content;
+}
+
 async function generateProject() {
   const model = document.getElementById('model-select').value;
   if (!model) { alert('Select a model first'); return; }
   const name = document.getElementById('gen-name').value.trim();
   if (!name) { alert('Enter an app name'); return; }
+
+  const platform = document.getElementById('gen-platform').value;
+  if (platform === 'game' && foundGame.name !== name) await findGame();
 
   const output = document.getElementById('generate-output');
   output.innerHTML = '<div style="padding:20px;color:var(--muted)"><div class="thinking"><span></span><span></span><span></span></div> Generating project...</div>';
@@ -281,8 +439,9 @@ async function generateProject() {
       body: JSON.stringify({
         model,
         app_name: name,
-        platform: document.getElementById('gen-platform').value,
+        platform,
         features,
+        game_rules: platform === 'game' ? foundGame.rules : '',
       })
     });
 
@@ -303,6 +462,8 @@ async function generateProject() {
         addToWeeklyTokenUsage(data.prompt_eval_count + (data.eval_count || 0));
       }
     }
+    btn.textContent = 'Checking...';
+    text = await checkProject(model, name, platform, text);
     lastGeneratedContent = text;
     output.innerHTML = renderMarkdown(text);
     output.querySelectorAll('pre code').forEach(el => hljs.highlightElement(el));

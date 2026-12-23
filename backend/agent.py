@@ -296,8 +296,11 @@ def _core_lessons_text() -> str:
 
 
 # Tools that only look. Plan mode allows nothing else.
-PLAN_TOOLS = {"web_search", "read_file", "list_files", "search_files", "find_file", "grep_files",
+PLAN_TOOLS = {"web_search", "read_file", "list_files", "search_files", "find_file", "grep_files", "code_map",
               "semantic_search", "get_skill", "check_command", "todo_write"}
+
+# A long file in one call can outgrow what the model may answer at once.
+BROKEN_CALL = """That tool call was NOT run: it was cut off or is not valid JSON. Send it again as one complete JSON object in a ```tool block, with quotes and line breaks inside strings escaped. If it was cut off because it is long, write the file in parts: write_file with the first part, then edit_file to add each next part."""
 
 PLAN_INSTRUCTIONS = """PLAN MODE IS ON. This overrides every instruction above about doing the work yourself.
 - Only look: read, list and search. Do not change files, run commands or install anything; those tools are switched off.
@@ -367,6 +370,7 @@ The tool will be executed for you and its real result given back to you as the n
 
 Working method (this is how top-tier coding agents operate — follow it):
 - PLAN FIRST: for any task needing 3+ steps, call todo_write with the full step list before doing anything else, then mark steps in_progress/completed as you actually go. Update it when reality diverges from the plan — the user sees this list live.
+- KNOW THE PROJECT: when you start work in a code base you have not seen yet, call code_map on its folder first.
 - SEARCH, DON'T GUESS: to find where something lives in the codebase, use grep_files (contents) / search_files (filenames) / read_file, and include real line numbers in what you tell the user. Never speculate about code you haven't read.
 - SURGICAL EDITS: for changes to existing files, use edit_file (exact old_string → new_string) — NOT write_file. Rewriting a whole file from memory silently drops whatever you misremembered; a targeted edit can only touch what you named. write_file is for genuinely new files only. Every edit/write returns a unified diff — read it to verify the change is what you intended.
 - DELEGATE HEAVY READING: when a task involves reading lots of files or long command output that you don't need verbatim (codebase exploration, "how does X work" research), use the task tool — the subagent burns ITS context on the reading and only the distilled report comes back to yours.
@@ -620,7 +624,8 @@ def _native_tool_call_to_fence(call: dict) -> str:
     try:
         args = json.loads(call.get("input") or "{}")
     except json.JSONDecodeError:
-        args = {}
+        # cut off: keep it unreadable, so that the loop asks for it again
+        return "```tool\n" + json.dumps({"name": call.get("name", "")})[:-1] + ', "arguments": ' + call["input"] + "\n```"
     return "```tool\n" + json.dumps({"name": call.get("name", ""), "arguments": args}) + "\n```"
 
 
@@ -691,6 +696,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
     # tool use at all) never fires an extra LLM call for nothing.
     used_learnable_tool = False
     consecutive_errors = 0
+    broken_calls = 0
     # Exact-name+args signature of every tool call this run has completed
     # (blocked repeats included). If the model re-issues the identical call,
     # we skip execution and hand the earlier result back instead of looping.
@@ -866,6 +872,12 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
             continue
         consecutive_errors = 0
         tool_spec, cut_at = _extract_tool_call(response_text)
+        if not tool_spec and "```tool" in response_text and broken_calls < 3:
+            broken_calls += 1
+            conv.append({"role": "assistant", "content": response_text[:2000]})
+            conv.append({"role": "tool", "content": BROKEN_CALL})
+            continue
+        broken_calls = 0
         if not tool_spec:
             conv.append({"role": "assistant", "content": response_text})
             if used_learnable_tool and not plan:
