@@ -184,6 +184,23 @@
     border-radius: 6px; transition: background .15s, color .15s;
   }
   .icon-btn:hover { color: var(--text); background: rgba(127,127,127,.12); }
+  .link-btn { background: none; border: 0; padding: 0; font: inherit; color: var(--accent2); cursor: pointer; text-align: left; }
+  .link-btn:hover, .model-name a:hover { text-decoration: underline; }
+  .model-name a { color: var(--accent2); text-decoration: none; }
+  a.btn { text-decoration: none; }
+
+  .connect-dialog { width: min(420px, 92vw); margin: auto; padding: 20px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); }
+  .connect-dialog::backdrop { background: rgba(0, 0, 0, .55); }
+  .connect-dialog form { display: flex; flex-direction: column; gap: 12px; }
+  .connect-dialog h3 { font-size: 16px; }
+  .connect-dialog p { font-size: 13px; line-height: 1.5; }
+  .connect-dialog .btn { justify-content: center; }
+  .connect-dialog .connect-or, .connect-dialog .connect-note { font-size: 12px; color: var(--muted); }
+  .connect-dialog .connect-or { text-align: center; }
+  .connect-dialog .connect-status:empty { display: none; }
+  .connect-dialog .connect-status { color: var(--warn); }
+  .connect-dialog .connect-buttons { display: flex; gap: 8px; justify-content: flex-end; }
+
   .btn-full { width: 100%; justify-content: center; }
 
   /* ── Tabs ── */

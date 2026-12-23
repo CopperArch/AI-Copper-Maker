@@ -16,19 +16,28 @@ from http_util import http_client, iter_lines, normalize_usage, raise_for_stream
 from storage import atomic_write, read_json
 
 CLOUD_PROVIDERS = {
-    "anthropic": {"label": "Claude (Anthropic)", "default_model": "claude-sonnet-5"},
-    "openai": {"label": "ChatGPT (OpenAI)", "default_model": "gpt-6-astra"},
-    "google": {"label": "Gemini (Google)", "default_model": "gemini-3.8-flash"},
-    "openrouter": {"label": "OpenRouter (any model)", "default_model": "anthropic/claude-sonnet-5"},
-    "nanogpt": {"label": "NanoGPT (any model)", "default_model": "anthropic/claude-sonnet-5"},
-    "haimaker": {"label": "haimaker.ai (any model)", "default_model": "anthropic/claude-sonnet-5"},
-    "perplexity": {"label": "Perplexity (Sonar)", "default_model": "sonar-pro"},
-    "opencodezen": {"label": "OpenCode Zen (any model)", "default_model": "big-pickle"},
+    "anthropic": {"label": "Claude (Anthropic)", "default_model": "claude-sonnet-5",
+                  "key_url": "https://platform.claude.com/settings/keys"},
+    "openai": {"label": "ChatGPT (OpenAI)", "default_model": "gpt-6-astra",
+               "key_url": "https://platform.openai.com/api-keys"},
+    "google": {"label": "Gemini (Google)", "default_model": "gemini-3.8-flash",
+               "key_url": "https://aistudio.google.com/apikey"},
+    "openrouter": {"label": "OpenRouter (any model)", "default_model": "anthropic/claude-sonnet-5",
+                   "key_url": "https://openrouter.ai/settings/keys"},
+    "nanogpt": {"label": "NanoGPT (any model)", "default_model": "anthropic/claude-sonnet-5",
+                "key_url": "https://nano-gpt.com/api"},
+    "haimaker": {"label": "haimaker.ai (any model)", "default_model": "anthropic/claude-sonnet-5",
+                 "key_url": "https://app.haimaker.ai"},
+    "perplexity": {"label": "Perplexity (Sonar)", "default_model": "sonar-pro",
+                   "key_url": "https://www.perplexity.ai/account/api/keys"},
+    "opencodezen": {"label": "OpenCode Zen (any model)", "default_model": "big-pickle",
+                    "key_url": "https://opencode.ai/auth"},
     # llama-3.3-70b-versatile (the previous default) was deprecated by Groq
     # on 2026-08-16 and no longer appears in its live lineup — confirmed via
     # vendor/awesome-free-llm-apis's data (dated 2026-08-21, see its
     # footnote 2) while wiring in that vendored provider list.
-    "groq": {"label": "Groq (fast open models)", "default_model": "openai/gpt-oss-120b"},
+    "groq": {"label": "Groq (fast open models)", "default_model": "openai/gpt-oss-120b",
+             "key_url": "https://console.groq.com/keys"},
 }
 
 # These model ids (and the CLOUD_PROVIDERS defaults above) go stale — this
@@ -277,7 +286,8 @@ async def _test_cloud_key(provider: str, key: str) -> None:
         elif provider == "google":
             r = await client.get("https://generativelanguage.googleapis.com/v1beta/models", params={"key": key})
         elif provider == "openrouter":
-            r = await client.get("https://openrouter.ai/api/v1/models",
+            # /models answers any key, even a made-up one
+            r = await client.get("https://openrouter.ai/api/v1/key",
                                   headers={"Authorization": f"Bearer {key}"})
         elif provider == "nanogpt":
             # NanoGPT's /v1/models is public/unauthenticated (returns 200 for
@@ -885,7 +895,7 @@ def _register_free_llm_api_providers() -> None:
         slug = _slugify_provider_name(name)
         if slug in CLOUD_PROVIDERS:
             continue  # already hand-curated (or already registered) — first-registered wins
-        CLOUD_PROVIDERS[slug] = {"label": f"{name} (free)", "default_model": model_ids[0]}
+        CLOUD_PROVIDERS[slug] = {"label": f"{name} (free)", "default_model": model_ids[0], "key_url": entry.get("url")}
         OPENAI_COMPATIBLE_BASE_URLS[slug] = base_url
         GATEWAY_MODEL_CHOICES[slug] = [{"model": mid, "label": mid} for mid in model_ids]
         GATEWAY_LIVE_PRICING_FETCHERS[slug] = _free_llm_api_live_pricing_fetcher(slug, base_url)

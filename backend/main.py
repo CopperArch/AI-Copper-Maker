@@ -16,6 +16,7 @@ import code_runner
 import core
 import db
 import files_api
+import game_files
 import games
 import image_api
 import lsp
@@ -113,7 +114,7 @@ app.add_middleware(LocalOnlyMiddleware)
 for module in (
     code_runner, project_check, project_run, system_api, search_api, image_api, files_api,
     model_library, agent, lsp, apk, projects, chats,
-    settings_api, mail, calendars, skills, routines, backup, rea, games,
+    settings_api, mail, calendars, skills, routines, backup, rea, games, game_files,
 ):
     app.include_router(module.router)
 

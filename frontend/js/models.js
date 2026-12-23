@@ -257,12 +257,9 @@ function renderModelsTab() {
          <button class="btn btn-secondary btn-sm" onclick="cancelPull('${id}')" style="margin-top:4px">✕ Cancel</button>`;
     let statusAndAction;
     if (isCloudOnly) {
-      const hasKey = cloudModelDetails.find(c => c.provider === 'openrouter')?.configured;
       statusAndAction = `
-        <span class="model-status">Free via OpenRouter</span>
-        ${hasKey
-          ? `<button class="btn btn-accent btn-sm" onclick="useCloudModel('openrouter/${escHtml(m.name)}')">Use</button>`
-          : `<span style="font-size:11px;color:var(--muted)">Needs an OpenRouter API key — add one in Paid ↓</span>`}`;
+        <span class="model-status">Free${m.context ? ` · ${Math.round(m.context / 1000)}k context` : ''}</span>
+        <button class="btn btn-accent btn-sm" onclick="pickCloudModel(${jsArg(m.name)})">Use</button>`;
     } else if (installed) {
       statusAndAction = `
         <span class="model-status">Installed</span>
@@ -284,7 +281,7 @@ function renderModelsTab() {
     return `
       <div class="model-card" id="card-${id}">
         <div class="model-info">
-          <div class="model-name">${escHtml(m.name)} ${providerBadge}${rankBadge}</div>
+          <div class="model-name">${isCloudOnly ? `<button class="link-btn" onclick="pickCloudModel(${jsArg(m.name)})">${escHtml(m.label)}</button>` : escHtml(m.name)} ${providerBadge}${rankBadge}</div>
           <div class="model-desc">${escHtml(m.desc)}</div>
           ${sizeLabel ? `<div class="model-size">${escHtml(sizeLabel)}</div>` : ''}
           ${ctx}
@@ -363,22 +360,18 @@ function renderModelsTab() {
 else if (catalogFilter === 'free') {
      const rows = catalog.filter(c => c.category !== 'uncensored');
      const filtered = rows.filter(r => matchesSearch(r.name, r.desc));
-     const localRows = filtered.filter(r => r.source === 'local' || r.provider === 'ollama').sort(byRank);
-     const onlineRows = filtered.filter(r => r.source === 'online' || r.provider === 'openrouter').sort(byRank);
+     const localRows = filtered.sort(byRank);
+     const onlineRows = freeModels.filter(m => matchesSearch(`${m.name} ${m.label}`, m.desc)).map(m => ({ ...m, provider: 'openrouter' }));
      html += sectionTitle('🆓', 'Free', 'open-weight models — free to download, free to run, yours forever');
-     // Local Install subsection
+     if (onlineRows.length) {
+       html += `<h3 class="models-section-title">☁️ Online Free <span>nothing to download — ${providers.openrouter?.configured ? 'pick one and go' : 'sign in to OpenRouter once, then pick one and go'}; OpenRouter limits how much you can send a day</span></h3>`;
+       html += onlineRows.map(card).join('');
+     }
      if (localRows.length) {
        html += `<h3 class="models-section-title">📥 Local Install <span>free to download, run locally on Ollama — no API key needed</span></h3>`;
        html += localRows.map(card).join('');
      }
-     // Online subsection
-     if (onlineRows.length) {
-       html += `<h3 class="models-section-title">☁️ Online Free <span>free via OpenRouter / cloud providers — need an API key</span></h3>`;
-       html += onlineRows.map(card).join('');
-     }
-     if (!filtered.length) {
-       html += emptyNote('No catalog models match your search.');
-     } else if (!localRows.length && !onlineRows.length) {
+     if (!localRows.length && !onlineRows.length) {
        html += emptyNote('No free models match your search.');
      }
    }
@@ -430,7 +423,7 @@ else if (catalogFilter === 'free') {
         return `
         <div class="model-card">
           <div class="model-info">
-            <div class="model-name">${escHtml(r.label)} ${isGateway ? '' : modelField}</div>
+            <div class="model-name"><button class="link-btn" onclick="connectProvider('${r.provider}')">${escHtml(r.label)}</button> ${isGateway ? '' : modelField}</div>
             ${isGateway ? modelField : ''}
             <div class="model-desc">${r.input_per_mtok === 0 && r.output_per_mtok === 0 ? 'Free' : `≈$${r.input_per_mtok?.toFixed(2) ?? '—'} in / $${r.output_per_mtok?.toFixed(2) ?? '—'} out per 1M tokens`}</div>
             ${budgetHtml}
@@ -439,7 +432,7 @@ else if (catalogFilter === 'free') {
             <span class="model-status ${r.configured ? '' : 'not-installed'}">${r.configured ? 'Key configured' : 'No API key'}</span>
             ${r.configured
               ? `<button class="btn btn-accent btn-sm" onclick="${useOnclick}">Use</button>`
-              : `<span style="font-size:11px;color:var(--muted)">Add a key below ↓</span>`}
+              : `<button class="btn btn-accent btn-sm" onclick="connectProvider('${r.provider}')">${providers[r.provider]?.sign_in ? 'Sign in' : 'Get a key'}</button>`}
           </div>
         </div>`;
       }).join('')
@@ -558,15 +551,16 @@ async function renderCloudProviders() {
   const el = document.getElementById('cloud-providers-list');
   if (!el) return;
   try {
-    const r = await fetch(`${API}/api/keys`);
-    const providers = await r.json();
+    if (!Object.keys(providers).length) await loadProviders();
     el.innerHTML = Object.entries(providers).map(([id, p]) => `
       <div class="model-card" id="cloud-card-${id}">
         <div class="model-info">
-          <div class="model-name">${escHtml(p.label)}</div>
+          <div class="model-name">${p.key_url ? `<a href="${escHtml(p.key_url)}" target="_blank" rel="noopener noreferrer" title="Open the page where you get a key">${escHtml(p.label)} ↗</a>` : escHtml(p.label)}</div>
           <div class="model-desc">${p.configured ? '✓ API key configured' : 'No API key set'}</div>
         </div>
-        <div style="display:flex;gap:6px;align-items:center">
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+          ${p.sign_in ? `<button class="btn btn-accent btn-sm" onclick="connectProvider('${id}')">${p.configured ? 'Account' : 'Sign in'}</button>` : ''}
+          ${p.key_url ? `<a class="btn btn-secondary btn-sm" href="${escHtml(p.key_url)}" target="_blank" rel="noopener noreferrer">Get key ↗</a>` : ''}
           <div class="pw-wrap" style="flex:none;width:180px">
             <input type="password" id="cloud-key-${id}" placeholder="${p.configured ? 'Replace key…' : 'Paste API key…'}"
               style="padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg,transparent);color:inherit">
@@ -590,18 +584,7 @@ async function saveApiKey(provider) {
   const original = desc?.textContent;
   if (desc) desc.textContent = 'Checking key…';
   try {
-    const r = await fetch(`${API}/api/keys`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ provider, key })
-    });
-    if (!r.ok) {
-      const e = await r.json();
-      throw new Error(e.detail || 'Key was rejected');
-    }
-    input.value = '';
-    await renderCloudProviders();
-    await loadModels();
+    await storeApiKey(provider, key);
   } catch (err) {
     if (desc) desc.textContent = 'Error: ' + err.message;
     else alert('Error: ' + err.message);
@@ -615,7 +598,8 @@ async function clearApiKey(provider) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ provider, key: '' })
   });
-  await renderCloudProviders();
+  await loadProviders();
+  renderCloudProviders();
   await loadModels();
 }
 

@@ -239,7 +239,9 @@ async function loadModels() {
         && !cloudModels.includes(keep)) {
       cloudModels = [keep, ...cloudModels];
     }
-    const allModels = [...installedModels, ...lmstudioModels, ...llamaCppModels, ...airllmModels, ...cloudModels];
+    const freeNames = freeModels.map(m => m.name);
+    cloudModels = cloudModels.filter(m => !freeNames.includes(m));
+    const allModels = [...installedModels, ...lmstudioModels, ...llamaCppModels, ...airllmModels, ...freeNames, ...cloudModels];
     sel.innerHTML = allModels.length
       ? [
           installedModels.length ? `<optgroup label="Local">${installedModels.map(m => `<option value="${m}">${m}</option>`).join('')}</optgroup>` : '',
@@ -249,6 +251,7 @@ async function loadModels() {
             const loaded = installedModelsAirllm.includes(m.replace(/^airllm\//, ''));
             return `<option value="${m}">${escHtml(airllmDisplayLabel(m))}${loaded ? '' : ' — not loaded yet'}</option>`;
           }).join('')}</optgroup>` : '',
+          freeModels.length ? `<optgroup label="Free online (OpenRouter)">${freeModels.map(m => `<option value="${escHtml(m.name)}">${escHtml(m.label)}</option>`).join('')}</optgroup>` : '',
           cloudModels.length ? `<optgroup label="Cloud">${cloudModels.map(m => `<option value="${m}">${m}</option>`).join('')}</optgroup>` : '',
         ].join('')
       : '<option value="">No models installed</option>';

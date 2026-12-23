@@ -1,9 +1,13 @@
 """Regression tests: each one reproduces a bug that shipped at some point."""
 import asyncio
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
+import pickle
+import struct
 import sys
 import tarfile
 import tempfile
@@ -11,6 +15,7 @@ import threading
 import time
 import unittest
 import zipfile
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -29,6 +34,7 @@ import code_runner
 import core
 import file_history
 import files_api
+import game_files
 import games
 import lsp
 import mail
@@ -334,6 +340,113 @@ class MailSecurityTests(unittest.TestCase):
             self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
 
+class GameFilesTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name).resolve()
+
+    def make(self, name, data=b"x"):
+        path = self.dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_what_a_game_was_made_with(self):
+        apk = io.BytesIO()
+        with zipfile.ZipFile(apk, "w") as z:
+            z.writestr("assets/bin/Data/Managed/a.dll", "")
+        love = io.BytesIO()
+        with zipfile.ZipFile(love, "w") as z:
+            z.writestr("main.lua", "")
+        machine = b"MZ" + bytes(58) + struct.pack("<I", 64) + b"PE\0\0" + bytes(300)
+        for engine, files in {
+            "Unity": {"Game.exe": machine, "Game_Data/globalgamemanagers": b"x"},
+            "GameMaker": {"Game.exe": machine, "data.win": b"FORM...."},
+            "Godot": {"Game.exe": machine, "Game.pck": b"GDPC...."},
+            "RPG Maker": {"Game.exe": machine, "www/js/rpg_core.js": b""},
+            "Ren'Py": {"Game.exe": machine, "game/archive.rpa": b""},
+            "Unreal Engine": {"Game.exe": machine, "Content/Paks/a.utoc": b""},
+            "LÖVE": {"game.exe": machine + love.getvalue()},
+            "Flash": {"game.swf": b"FWS"},
+            "Web page": {"Game.exe": machine, "resources/app.asar": b""},
+            "machine code": {"Game.exe": machine, "unins000.exe": machine * 9},
+        }.items():
+            folder = self.dir / engine.replace("'", "")
+            for name, data in files.items():
+                self.make(f"{folder.name}/{name}", data)
+            self.assertEqual(game_files.recognise(folder)[0], engine)
+        self.assertEqual(game_files.recognise(self.make("a.apk", apk.getvalue()))[0], "Unity")
+        self.assertEqual(game_files.recognise(self.dir / "machine code")[1].name, "Game.exe")
+        with self.assertRaises(game_files.CannotRead):
+            game_files.recognise(self.make("empty/notes.doc").parent)
+
+    def test_archives_stay_in_their_folder(self):
+        listed = json.dumps({"files": {"js": {"files": {"main.js": {"size": 4, "offset": "0"}}},
+                                       "../../out.js": {"size": 4, "offset": "0"}}}).encode()
+        asar = self.make("app.asar", struct.pack("<4I", 4, len(listed) + 8, len(listed) + 4, len(listed)) + listed + b"code")
+        game_files._unpack_asar(asar, self.dir / "deep/out")
+        self.assertEqual((self.dir / "deep/out/js/main.js").read_text(), "code")
+        self.assertFalse((self.dir / "out.js").exists())
+
+        body = b"RPA-3.0 %016x %08x\n" % (38, 0x42)
+        index = zlib.compress(pickle.dumps({"script.rpy": [(34 ^ 0x42, 4 ^ 0x42, b"")]}))
+        rpa = self.make("a.rpa", body + b"code" + index)
+        game_files._unpack_rpa(rpa, self.dir / "rpa")
+        self.assertEqual((self.dir / "rpa/script.rpy").read_text(), "code")
+        bad = self.make("b.rpa", body + b"code" + zlib.compress(pickle.dumps(os.getcwd)))
+        with self.assertRaises(game_files.CannotRead):
+            game_files._unpack_rpa(bad, self.dir / "rpa")
+
+    def test_the_games_own_code_comes_first_and_unity_values_are_found(self):
+        self.make("g/Assets/Scripts/Assembly-CSharp/Player.cs", b"class Player {}")
+        self.make("g/Assets/Scripts/Assembly-CSharp/Player.cs.meta", b"guid: abc123\n")
+        self.make("g/Assets/Scripts/Assembly-CSharp/OptionsMenu.cs", b"class OptionsMenu {}")
+        self.make("g/Assets/Scripts/UnityEngine.UI/Button.cs", b"class Button {}")
+        self.make("g/Assets/level.unity", b"--- !u!114 &1\nMonoBehaviour:\n  m_Enabled: 1\n"
+                                          b"  m_Script: {fileID: 1, guid: abc123, type: 3}\n  speed: 7.5\n")
+        parts = game_files._parts(self.dir / "g", 5000)
+        self.assertEqual(len(parts), 1)
+        self.assertIn("level / Player: speed: 7.5", parts[0])
+        self.assertLess(parts[0].index("class Player"), parts[0].index("class OptionsMenu"))
+        self.assertNotIn("Button", parts[0])
+        self.assertGreater(len(game_files._parts(self.dir / "g", 40)), 2)
+
+    def study(self, answer):
+        with patch.object(core, "load_config", lambda: {"save_dir": str(self.dir)}), patch.object(game_files, "_answer", answer), \
+                patch.object(game_files, "_room", AsyncMock(return_value=60)):
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081")
+            r = client.post("/api/games/study", json={"folder": str(self.dir / "games read/g"), "name": "G", "model": "m"})
+            return [json.loads(line) for line in r.text.splitlines()][-1]
+
+    def test_studying_carries_on_where_it_stopped(self):
+        for i in range(3):
+            self.make(f"games read/g/original/level{i}.lua", f"speed = {i}".encode() + b" " * 20 + b"-- end")
+        asked = []
+
+        async def limited(model, prompt):
+            asked.append(prompt)
+            if len(asked) == 3:
+                raise game_files.CannotRead("daily limit")
+            return "speed"
+        first = self.study(limited)
+        self.assertEqual((first["read"], first["parts"], first["problem"]), (2, 3, "daily limit"))
+        second = self.study(limited)
+        self.assertEqual((second["read"], second["problem"], len(asked)), (3, "", 4))
+        self.assertTrue((self.dir / "games read/g/DESIGN.md").exists())
+
+    def test_reading_needs_a_game_in_an_allowed_place(self):
+        client = TestClient(main.app, base_url="http://127.0.0.1:8081")
+        with patch.object(files_api, "_is_path_under_wide_roots", return_value=False), patch.object(game_files, "installed_games", return_value=[]):
+            self.assertEqual(client.post("/api/games/read", json={"path": str(self.dir)}).status_code, 403)
+        with patch.object(files_api, "_is_path_under_wide_roots", return_value=True), \
+                patch.object(core, "load_config", lambda: {"save_dir": str(self.dir / "saved")}):
+            self.make("plain/index.html", b"<canvas>")
+            self.make("plain/game.js", b"let speed = 4")
+            done = json.loads(client.post("/api/games/read", json={"path": str(self.dir / "plain")}).text.splitlines()[-1])
+        self.assertEqual((done["engine"], done["files"]), ("Web page", 2))
+
+
 class SignInTests(unittest.TestCase):
     def test_a_service_without_password_sign_in_says_so(self):
         with patch("imaplib.IMAP4_SSL") as imap:
@@ -353,6 +466,66 @@ class SignInTests(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         asyncio.run(cloud._test_cloud_key("opencodezen", "k"))
+
+    def test_openrouter_sign_in_saves_a_key_of_the_users_account(self):
+        exchanges = []
+
+        def openrouter(request):
+            exchanges.append(json.loads(request.content))
+            return httpx.Response(200 if exchanges[-1]["code"] == "good" else 403, json={"key": "sk-or-secret"})
+
+        def fake_client(**_):
+            return httpx.AsyncClient(transport=httpx.MockTransport(openrouter))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, "API_KEYS_FILE", Path(tmp) / "k.json"), \
+                patch.object(model_library, "http_client", fake_client):
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081", follow_redirects=False)
+            core._save_api_keys({"groq": "kept"})
+
+            def begin():
+                url = urlsplit(client.get("/api/oauth/openrouter/login").headers["location"])
+                self.assertEqual((url.scheme, url.netloc, url.path), ("https", "openrouter.ai", "/auth"))
+                return {name: value[0] for name, value in parse_qs(url.query).items()}
+
+            def finish(**query):
+                return client.get("/api/oauth/openrouter/callback", params=query).headers["location"]
+
+            asked = begin()
+            self.assertEqual(asked["callback_url"], "http://localhost:8081/api/oauth/openrouter/callback")
+            self.assertEqual(finish(code="good", state="made up"), "/?openrouter=cancelled")
+            self.assertEqual(finish(), "/?openrouter=cancelled")
+            self.assertEqual(exchanges, [])
+            self.assertEqual(finish(code="good", state=asked["state"]), "http://127.0.0.1:8081/?openrouter=connected")
+            digest = hashlib.sha256(exchanges[0]["code_verifier"].encode()).digest()
+            self.assertEqual(asked["code_challenge"], base64.urlsafe_b64encode(digest).decode().rstrip("="))
+            self.assertEqual(core._stored_api_keys(), {"groq": "kept", "openrouter": "sk-or-secret"})
+            # a state works once
+            self.assertEqual(finish(code="good", state=asked["state"]), "/?openrouter=cancelled")
+            self.assertEqual(finish(code="bad", state=begin()["state"]), "http://127.0.0.1:8081/?openrouter=failed")
+            keys = client.get("/api/keys")
+            self.assertNotIn("sk-or-secret", keys.text)
+            self.assertTrue(keys.json()["openrouter"]["configured"])
+
+    def test_every_provider_has_a_page_to_get_a_key(self):
+        for name, provider in cloud.CLOUD_PROVIDERS.items():
+            self.assertRegex(provider.get("key_url") or "", r"^https://", name)
+
+    def test_free_models_are_those_that_cost_nothing_and_answer_in_text(self):
+        def model(name, price="0", out=("text",), tools=False):
+            return {"id": name, "name": f"{name} (free)", "pricing": {"prompt": price, "completion": price},
+                    "architecture": {"output_modalities": list(out)}, "supported_parameters": ["tools"] if tools else []}
+
+        listed = AsyncMock(return_value=[model("a/plain:free"), model("b/paid", "0.001"), model("c/tools:free", tools=True),
+                                         model("d/music:free", out=("audio",)), model("openrouter/auto", "-1"),
+                                         model("openrouter/free", tools=True)])
+        with patch.object(cloud, "_fetch_openrouter_models", listed), patch.object(model_library, "_free_models", (0, [])):
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081")
+            found = [client.get("/api/models/free").json()["models"] for _ in range(2)]
+        self.assertEqual([m["name"] for m in found[0]],
+                         ["openrouter/openrouter/free", "openrouter/c/tools:free", "openrouter/a/plain:free"])
+        self.assertEqual(found[0][2]["label"], "a/plain:free")
+        self.assertEqual(found[0], found[1])
+        listed.assert_awaited_once()
 
     def test_google_sign_in_imports_mail_and_calendar(self):
         seen = []

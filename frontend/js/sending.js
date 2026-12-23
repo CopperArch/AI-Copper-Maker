@@ -36,6 +36,9 @@ function sendMessage() {
 
   const model = document.getElementById('model-select').value;
   if (!model) { alert('Please select a model first'); return; }
+  if (!modelReady(model)) return;
+  const game = pendingFiles.length ? '' : gameAskedFor(text);
+  if (game) { input.value = ''; recreateGame(game); return; }
 
   const conv = conversations.find(c => c.id === convId);
 

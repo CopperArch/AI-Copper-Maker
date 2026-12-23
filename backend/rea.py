@@ -11,7 +11,6 @@ import platform
 import re
 import shutil
 import tarfile
-import time
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -34,7 +33,6 @@ JADX_URL = "https://github.com/1013503897/jadx-headless-mcp/releases/download/v0
 JADX_SHA256 = "4b9a01c23845c123c217840182d2b5f2c26a7ca20dec3d08810b310fc80a2372"
 WINDOWS = platform.system() == "Windows"
 
-SECONDS_TO_READ = 150
 PROMPT_CHARS = 20_000
 # Written by build tools, not by the people who made the app.
 GENERATED = re.compile(r"(^|[.$])(R|BuildConfig|BR|DataBinderMapperImpl)([.$]|$)|ExternalSynthetic|databinding|_Factory|_Impl|Hilt_|Dagger")
@@ -127,8 +125,8 @@ async def _node_download(client, system: str, arch: str) -> tuple[str, str]:
     return base + name, next(line.split()[0] for line in sums.text.splitlines() if line.endswith("  " + name))
 
 
-async def _java_download(client, system: str, arch: str) -> tuple[str, str]:
-    answer = await client.get("https://api.adoptium.net/v3/assets/latest/21/hotspot", params={
+async def _java_download(client, system: str, arch: str, version: int = 21) -> tuple[str, str]:
+    answer = await client.get(f"https://api.adoptium.net/v3/assets/latest/{version}/hotspot", params={
         "architecture": "aarch64" if arch == "arm64" else arch, "image_type": "jdk", "os": system, "vendor": "eclipse"})
     answer.raise_for_status()
     package = answer.json()[0]["binary"]["package"]
@@ -263,16 +261,13 @@ def _in_order(classes: list[str]) -> list[str]:
     return sorted(own, key=lambda c: (not re.search(r"Activity|Fragment|Screen|ViewModel|Game", c), c))
 
 
-async def _class_source(rea: Session, apk: str, name: str, deadline: float) -> str:
+async def _class_source(rea: Session, apk: str, name: str) -> str:
     about = await rea.call("inspect_android_class", path=apk, class_name=name, detail="complete")
     lines = [f"class {name} {{"]
     lines += [f"    {f['reported_type']} {f['name']};" for f in about["fields"] if not f["name"].startswith("$")]
     for method in about["methods"]:
         if method["name"].startswith(("$", "access$", "-$")):
             continue
-        if time.monotonic() > deadline:
-            lines.append("    // The time limit was reached here.")
-            break
         try:
             found = await rea.call("inspect_android_method", path=apk, class_name=name,
                                    method_name=method["name"], overload_index=method["overload_index"])
@@ -318,14 +313,11 @@ async def decompile_apk(req: DecompileRequest):
                 maker = ".".join(req.package.split(".")[:2])
                 classes = (await rea.call("search_android_classes", query=maker, **search))["matches"]
             classes = _in_order(classes)
-            deadline = time.monotonic() + SECONDS_TO_READ
             sources, written = [], set()
             for name in classes:
-                if time.monotonic() > deadline:
-                    break
                 yield {"status": f"Reading {name.rsplit('.', 1)[-1]} ({len(sources) + 1} of {len(classes)})..."}
                 try:
-                    source = await _class_source(rea, str(apk), name, deadline)
+                    source = await _class_source(rea, str(apk), name)
                 except ValueError:
                     continue
                 # The names come from the app, so nothing in them may lead out of the folder.

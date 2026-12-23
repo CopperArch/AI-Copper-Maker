@@ -211,7 +211,7 @@ It is a GAME that has to play exactly like the original {req.app_name}:
 """
         if req.game_rules:
             version_guidance += f"""
-HOW THE ORIGINAL IS PLAYED (from Wikipedia; trust this over your memory):
+HOW THE ORIGINAL WORKS (trust this over your memory):
 {req.game_rules}
 """
 
