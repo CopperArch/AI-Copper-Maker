@@ -164,6 +164,7 @@ async function startApkBuild(projectDir, appName, method) {
     : { project_dir: projectDir, build_type: method === 'local-release' ? 'release' : 'debug' };
   const statusLabels = {
     configuring: 'Configuring EAS Build...',
+    installing: 'Installing the project\'s packages (first time only)...',
     prebuild: 'Generating native Android project (first time only)...',
     building: isEas ? 'Building on Expo\'s servers (this can take 5-20+ minutes)...' : 'Building locally with Gradle...',
     downloading: 'Downloading .apk...'

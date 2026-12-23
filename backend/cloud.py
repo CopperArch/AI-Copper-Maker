@@ -58,14 +58,14 @@ GATEWAY_MODEL_CHOICES = {
         {"model": "google/gemini-3.8-flash", "label": "Gemini 3.8 Flash"},
         {"model": "deepseek/deepseek-v4-pro", "label": "DeepSeek V4 Pro"},
         {"model": "deepseek/deepseek-chat", "label": "DeepSeek V3 (deepseek-chat)"},
-        {"model": "deepseek/deepseek-r1", "label": "DeepSeek R1 (reasoning)"},
+        {"model": "deepseek/deepseek-r1-0528", "label": "DeepSeek R1 (reasoning)"},
     ],
     "nanogpt": [
         {"model": "anthropic/claude-sonnet-5", "label": "Claude Sonnet 5"},
         {"model": "anthropic/claude-opus-5", "label": "Claude Opus 5"},
         {"model": "openai/gpt-6-astra", "label": "GPT-6 Astra"},
         {"model": "google/gemini-3.8-flash", "label": "Gemini 3.8 Flash"},
-        {"model": "deepseek/deepseek-v4-pro", "label": "DeepSeek V4 Pro"},
+        {"model": "deepseek/deepseek-v4-pro-0813", "label": "DeepSeek V4 Pro"},
         {"model": "deepseek/deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash"},
     ],
     "haimaker": [
@@ -320,7 +320,8 @@ async def _test_cloud_key(provider: str, key: str) -> None:
                                   headers={"Authorization": f"Bearer {key}"})
         else:
             return
-    if r.status_code != 200:
+    # 429 is a used-up allowance: the key itself was accepted (a wrong one gets 401).
+    if r.status_code not in (200, 429):
         raise ValueError(f"{r.status_code}: {r.text[:300]}")
 
 

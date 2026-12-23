@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-15-intel]
         python: ["3.11", "3.14"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
@@ -38,6 +38,38 @@ jobs:
           curl -fs http://127.0.0.1:8081/ | grep "<title>"
           curl -fs http://127.0.0.1:8081/api/health
           kill %1
+
+  mac-install:
+    name: Mac install, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install as a user would, with Ollama and the login agent
+        run: |
+          # skip the model download, no language servers, start with the Mac
+          printf '6\nn\ny\n' | ./install.sh
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:8081/api/version && break; sleep 1; done
+          curl -fs http://127.0.0.1:8081/ | grep "<title>"
+          curl -fs http://127.0.0.1:8081/api/system/ram | tee ram.json
+          python3 -c 'import json; r = json.load(open("ram.json")); assert r["total_gb"] > 4 and 0 < r["available_gb"] <= r["total_gb"], r'
+      - name: Get an answer from a real model
+        run: |
+          ollama pull qwen2.5-coder:0.5b
+          ask() { curl -fsS --max-time 300 -H 'Content-Type: application/json' "http://127.0.0.1:8081$1" -d "$2"; }
+          ask /api/models/select '{"model": "qwen2.5-coder:0.5b"}' | tail -c 300
+          ask /api/execute '{"language": "python", "code": "print(6 * 7)"}' | tee run.txt | tail -c 300
+          grep -q 42 run.txt
+          ollama ps
+      - if: failure()
+        run: cat ~/Library/Logs/LLMCoder/*.log /tmp/ollama.log | tail -n 80
 
   docker:
     name: Docker, ${{ matrix.os }}

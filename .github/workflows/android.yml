@@ -1,0 +1,76 @@
+# Builds a freshly generated Expo project into an installable .apk through the
+# app itself, the way the "Build Android APK" button does.
+name: Android build
+
+on:
+  push:
+    branches: [master, overhaul]
+    paths: [backend/project_run.py, backend/apk.py, backend/rea.py, .github/workflows/android.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - run: pip install -r backend/requirements.txt
+      - name: Build a debug and a release .apk, then analyse the result
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          (cd backend && python -m uvicorn main:app --host 127.0.0.1 --port 8081 > ../server.log 2>&1) &
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:8081/api/version && break; sleep 1; done
+          cat > check.py <<'PY'
+          import json, pathlib, sys, time, urllib.request
+          project = pathlib.Path.home() / "Downloads" / "LLM-CODER" / "build-check"
+          project.mkdir(parents=True)
+          (project / "package.json").write_text(json.dumps({"name": "build-check", "version": "1.0.0", "main": "node_modules/expo/AppEntry.js",
+              "dependencies": {"expo": "~52.0.0", "react": "18.3.1", "react-native": "0.76.5"}}))
+          (project / "app.json").write_text(json.dumps({"expo": {"name": "Build Check", "slug": "build-check"}}))
+          (project / "App.js").write_text("import { Text, View } from 'react-native';\nexport default function App() { return <View><Text>Hello from the build check</Text></View>; }\n")
+
+          def post(path, body):
+              request = urllib.request.Request("http://127.0.0.1:8081" + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+              return urllib.request.urlopen(request, timeout=3000)
+
+          for kind in ("debug", "release"):
+              started, tail, ready = time.time(), [], None
+              for line in post("/api/project/build-apk-local", {"project_dir": str(project), "build_type": kind}):
+                  event = json.loads(line)
+                  if event["type"] == "ready":
+                      ready = event["path"]
+                  else:
+                      tail = (tail + [event.get("text", event.get("status", ""))])[-60:]
+              if not ready:
+                  sys.exit(f"::error::{kind} build failed\n" + "".join(tail))
+              print(f"{kind}: {ready}, {pathlib.Path(ready).stat().st_size / 1e6:.0f} MB in {time.time() - started:.0f} s", flush=True)
+              facts = json.load(post("/api/apk/analyze", {"path": ready}))
+              assert facts["app_name"] == "Build Check" and facts["package"] == "com.anonymous.buildcheck" and facts["decompiled"], facts["apk_context"][:800]
+          PY
+          python check.py
+          signer=$(ls "$ANDROID_HOME"/build-tools/*/lib/apksigner.jar | tail -n 1)
+          for apk in ~/Downloads/LLM-CODER/build-check/*.apk; do java -jar "$signer" verify --print-certs "$apk" | head -n 2; done
+      - if: failure()
+        run: tail -n 60 server.log

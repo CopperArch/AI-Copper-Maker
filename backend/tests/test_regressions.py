@@ -10,6 +10,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
 
 import backend_config
 import db
@@ -301,6 +304,74 @@ class MailSecurityTests(unittest.TestCase):
             mail._imap_list_folders(account)
         for context in (smtp.return_value.starttls.call_args.kwargs["context"], imap.call_args.kwargs["ssl_context"]):
             self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+
+
+class SignInTests(unittest.TestCase):
+    def test_a_service_without_password_sign_in_says_so(self):
+        with patch("imaplib.IMAP4_SSL") as imap:
+            server = imap.return_value.__enter__.return_value
+            server.capabilities = ("IMAP4REV1", "AUTH=XOAUTH2", "LOGINDISABLED")
+            with self.assertRaisesRegex(RuntimeError, "no longer accepts"):
+                mail._test_imap_login("outlook.office365.com", 993, "u", "p")
+            server.login.assert_not_called()
+
+    def test_a_used_up_allowance_is_not_a_wrong_key(self):
+        for status, accepted in ((429, True), (401, False)):
+            def client(**_):
+                return httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(status, json={})))
+            with patch.object(cloud, "http_client", client):
+                if accepted:
+                    asyncio.run(cloud._test_cloud_key("opencodezen", "k"))
+                else:
+                    with self.assertRaises(ValueError):
+                        asyncio.run(cloud._test_cloud_key("opencodezen", "k"))
+
+    def test_google_sign_in_imports_mail_and_calendar(self):
+        seen = []
+
+        def google(request):
+            seen.append(request)
+            if request.url.path == "/token":
+                form = parse_qs(request.content.decode())
+                return httpx.Response(200, json={"access_token": "at", "expires_in": 3599, "token_type": "Bearer",
+                                                 **({"refresh_token": "rt"} if form["grant_type"] == ["authorization_code"] else {})})
+            if request.url.path.endswith("/userinfo"):
+                return httpx.Response(200, json={"sub": "1", "email": "ann@example.com"})
+            if request.url.path.endswith("/calendarList"):
+                return httpx.Response(200, json={"items": [{"id": "ann@example.com", "summary": "Ann"}]})
+            return httpx.Response(200, json={"id": "event"})
+
+        def fake_client(**_):
+            return httpx.AsyncClient(transport=httpx.MockTransport(google))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mail, "GOOGLE_OAUTH_FILE", Path(tmp) / "g.json"), \
+                patch.object(core, "EMAIL_ACCOUNTS_FILE", Path(tmp) / "e.json"), \
+                patch.object(core, "CALENDAR_ACCOUNTS_FILE", Path(tmp) / "c.json"), \
+                patch.object(mail, "http_client", fake_client), patch.object(calendars, "http_client", fake_client):
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081", follow_redirects=False)
+            client.post("/api/oauth/google/config", json={"client_id": " id ", "client_secret": "secret"})
+            login = parse_qs(urlsplit(client.get("/api/oauth/google/login").headers["location"]).query)
+            self.assertEqual(login["redirect_uri"], ["http://127.0.0.1:8081/api/oauth/google/callback"])
+            self.assertIn("https://mail.google.com/", login["scope"][0])
+
+            forged = client.get("/api/oauth/google/callback", params={"code": "c", "state": "forged"})
+            self.assertIn("invalid_state", forged.headers["location"])
+            self.assertEqual(seen, [])
+
+            back = client.get("/api/oauth/google/callback", params={"code": "c", "state": login["state"][0]})
+            pending = parse_qs(urlsplit(back.headers["location"]).query)["google_oauth_pending"][0]
+            self.assertEqual(client.get(f"/api/oauth/google/pending/{pending}").json()["email"], "ann@example.com")
+            done = client.post("/api/oauth/google/confirm", json={"pending_id": pending, "import_email": True, "import_calendar": True})
+            self.assertEqual(done.status_code, 200)
+            shown = client.get("/api/email/accounts").text + client.get("/api/calendar/accounts").text
+            self.assertIn("ann@example.com", shown)
+            self.assertNotIn('"rt"', shown)
+
+            account = core._load_json_list(core.CALENDAR_ACCOUNTS_FILE)[0]
+            token = asyncio.run(mail._google_access_token(account["google_account_id"]))
+            asyncio.run(calendars._push_to_google_calendar(account, {"title": "Lunch", "start": "2026-12-24T12:00"}, token))
+            self.assertEqual(seen[-1].headers["authorization"], "Bearer at")
+            self.assertRegex(json.loads(seen[-1].content)["start"]["dateTime"], r"[+-]\d\d:\d\d$")
 
 
 class MailTests(unittest.TestCase):

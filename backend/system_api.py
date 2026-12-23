@@ -2,6 +2,7 @@
 import asyncio
 import os
 import platform
+import re
 import subprocess
 
 from fastapi import APIRouter
@@ -39,6 +40,15 @@ async def system_ram():
             "available_gb": round(stat.ullAvailPhys / 1e9, 1),
             "total_gb": round(stat.ullTotalPhys / 1e9, 1),
         }
+    if platform.system() == "Darwin":
+        try:
+            total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5, check=True).stdout)
+            pages = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5, check=True).stdout
+            size = int(re.search(r"page size of (\d+)", pages)[1])
+            free = sum(int(n) for n in re.findall(r"^Pages (?:free|inactive|speculative|purgeable):\s+(\d+)", pages, re.M)) * size
+            return {"available_gb": round(free / 1e9, 1), "total_gb": round(total / 1e9, 1)}
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            return {"available_gb": None, "total_gb": None, "error": "memory info unavailable"}
     info = {}
     try:
         with open("/proc/meminfo", encoding="utf-8") as f:

@@ -253,7 +253,7 @@ async def _google_access_token(google_account_id: str) -> str:
 
 EMAIL_PROVIDERS = {
     "gmail":    {"label": "Gmail",                      "imap_host": "imap.gmail.com",        "imap_port": 993, "smtp_host": "smtp.gmail.com",      "smtp_port": 587, "smtp_ssl": False, "note": "Requires a Google App Password (Google Account > Security > 2-Step Verification > App passwords)."},
-    "outlook":  {"label": "Outlook / Office 365",       "imap_host": "outlook.office365.com", "imap_port": 993, "smtp_host": "smtp.office365.com",  "smtp_port": 587, "smtp_ssl": False, "note": "Requires a Microsoft app password (account.microsoft.com > Security > App passwords)."},
+    "outlook":  {"label": "Outlook / Office 365",       "imap_host": "outlook.office365.com", "imap_port": 993, "smtp_host": "smtp.office365.com",  "smtp_port": 587, "smtp_ssl": False, "note": "Not available: Microsoft no longer accepts passwords or app passwords from other apps, only its own sign-in, which this app does not have yet."},
     "yahoo":    {"label": "Yahoo Mail",                 "imap_host": "imap.mail.yahoo.com",   "imap_port": 993, "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app password in Yahoo Account Security."},
     "icloud":   {"label": "iCloud Mail",                "imap_host": "imap.mail.me.com",      "imap_port": 993, "smtp_host": "smtp.mail.me.com",    "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app-specific password at appleid.apple.com."},
     "fastmail": {"label": "Fastmail",                   "imap_host": "imap.fastmail.com",     "imap_port": 993, "smtp_host": "smtp.fastmail.com",   "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app password in Fastmail Settings > Password & Security."},
@@ -393,6 +393,8 @@ def _test_imap_login(host: str, port: int, username: str, password: str) -> None
     imaplib is blocking — so the add-account request doesn't stall the event
     loop while it connects."""
     with _open_imap(host, port) as imap:
+        if "LOGINDISABLED" in imap.capabilities:
+            raise RuntimeError("this mail service no longer accepts passwords or app passwords from other apps")
         imap.login(username, password)
 
 @router.post("/api/email/accounts")
@@ -912,6 +914,8 @@ async def send_email(req: SendEmailRequest):
             if account.get("auth") == "oauth":
                 auth_string = f"user={user}\x01auth=Bearer {access_token}\x01\x01"
                 code, resp = server.docmd("AUTH", "XOAUTH2 " + base64.b64encode(auth_string.encode()).decode())
+                if code == 334:  # refused; an empty answer makes the server say why
+                    code, resp = server.docmd("")
                 if code != 235:
                     raise smtplib.SMTPAuthenticationError(code, resp)
             else:

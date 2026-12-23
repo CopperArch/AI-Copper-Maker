@@ -93,6 +93,35 @@ def _patch_package_json(project_dir: Path, package: str, action: str) -> bool:
         pkg_file.write_text(json.dumps(data, indent=2), encoding="utf-8", newline="\n")
     return changed
 
+MAX_INSTALL_REPAIR_ATTEMPTS = 8
+
+async def _install_packages(project_dir: Path, install_cmd: list[str]):
+    """Runs the install and yields its log as events, repairing package.json
+    when it names packages that do not exist. An "error" event comes last."""
+    for _ in range(MAX_INSTALL_REPAIR_ATTEMPTS):
+        log_so_far = ""
+        try:
+            proc = await spawn(
+                *code_runner._win_exec_args(install_cmd), cwd=str(project_dir),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            )
+            async for _label, line in stream_output(proc, 600):
+                log_so_far += line
+                yield {"type": "log", "text": line}
+        except asyncio.TimeoutError:
+            yield {"type": "error", "text": "Install timed out after 10 minutes.\n"}
+            return
+        if proc.returncode == 0:
+            return
+        bad = _find_bad_npm_package(log_so_far) if install_cmd[0] == "npm" else None
+        if not (bad and _patch_package_json(project_dir, *bad)):
+            yield {"type": "error", "text": f"Install failed (exit code {proc.returncode}).\n"}
+            return
+        pkg, action = bad
+        fix = "removing it" if action == "remove" else "relaxing its pinned version to latest"
+        yield {"type": "log", "text": f"'{pkg}' doesn't exist on npm — {fix} and retrying install...\n"}
+    yield {"type": "error", "text": f"Install still failing after {MAX_INSTALL_REPAIR_ATTEMPTS} automatic dependency repairs — giving up.\n"}
+
 async def _drain_running_process(run_id: str):
     """Keeps reading a dev server's stdout after we've already told the
     frontend it's ready — otherwise a full stdout pipe buffer would eventually
@@ -150,40 +179,11 @@ async def run_project(req: ProjectRunRequest):
             return
 
         yield json.dumps({"type": "status", "status": "installing"}) + "\n"
-        MAX_INSTALL_REPAIR_ATTEMPTS = 8
-        for attempt in range(MAX_INSTALL_REPAIR_ATTEMPTS):
-            log_so_far = ""
-            try:
-                proc = await spawn(
-                    *code_runner._win_exec_args(install_cmd), cwd=str(project_dir),
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-                )
-                async for _, line in stream_output(proc, 300):
-                    log_so_far += line
-                    yield json.dumps({"type": "log", "text": line}) + "\n"
-                code = proc.returncode
-            except asyncio.TimeoutError:
-                yield json.dumps({"type": "error", "text": "Install timed out after 5 minutes.\n"}) + "\n"
+        async for event in _install_packages(project_dir, install_cmd):
+            yield json.dumps(event) + "\n"
+            if event["type"] == "error":
                 state["status"] = "error"
                 return
-
-            if code == 0:
-                break
-
-            bad = _find_bad_npm_package(log_so_far) if not is_flutter else None
-            if bad and _patch_package_json(project_dir, *bad):
-                pkg, action = bad
-                fix = "removing it" if action == "remove" else "relaxing its pinned version to latest"
-                yield json.dumps({"type": "log", "text": f"'{pkg}' doesn't exist on npm — {fix} and retrying install...\n"}) + "\n"
-                continue
-
-            yield json.dumps({"type": "error", "text": f"Install failed (exit code {code}).\n"}) + "\n"
-            state["status"] = "error"
-            return
-        else:
-            yield json.dumps({"type": "error", "text": f"Install still failing after {MAX_INSTALL_REPAIR_ATTEMPTS} automatic dependency repairs — giving up.\n"}) + "\n"
-            state["status"] = "error"
-            return
 
         if not is_flutter and not is_desktop:
             # Guaranteed regardless of what the model's package.json declared
@@ -535,10 +535,22 @@ async def build_apk_local(req: BuildApkLocalRequest):
     java_home = _find_java_home()
 
     async def stream():
-        env = {**os.environ, "ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": str(sdk)}
+        env = {**os.environ, "CI": "1", "ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": str(sdk)}
         if java_home:
             env["JAVA_HOME"] = java_home
             env["PATH"] = str(Path(java_home) / "bin") + os.pathsep + env.get("PATH", "")
+
+        # A project that was generated but never run has no packages yet, and
+        # both prebuild and Gradle read them.
+        if (project_dir / "package.json").exists() and not (project_dir / "node_modules").exists():
+            if shutil.which("npm") is None:
+                yield json.dumps({"type": "error", "text": "'npm' not found on this system — install Node.js first.\n"}) + "\n"
+                return
+            yield json.dumps({"type": "status", "status": "installing"}) + "\n"
+            async for event in _install_packages(project_dir, ["npm", "install"]):
+                yield json.dumps(event) + "\n"
+                if event["type"] == "error":
+                    return
 
         android_dir = project_dir / "android"
         if not android_dir.exists():
@@ -548,7 +560,7 @@ async def build_apk_local(req: BuildApkLocalRequest):
             yield json.dumps({"type": "status", "status": "prebuild"}) + "\n"
             try:
                 proc = await spawn(
-                    *code_runner._win_exec_args(["npx", "--yes", "expo", "prebuild", "--platform", "android", "--non-interactive"]),
+                    *code_runner._win_exec_args(["npx", "--yes", "expo", "prebuild", "--platform", "android"]),
                     cwd=str(project_dir), env=env,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 )

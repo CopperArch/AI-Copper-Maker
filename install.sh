@@ -136,13 +136,20 @@ success "Ollama daemon running"
 # ── 3. Detect hardware and recommend models ────────────────────────────────────
 info "Detecting hardware..."
 
-SYS_RAM_GB=$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 0)
+if [ "$(uname -s)" = "Darwin" ]; then
+    SYS_RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+else
+    SYS_RAM_GB=$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 0)
+fi
 
 GPU_VENDOR="none"
 GPU_NAME="(none detected)"
 GPU_VRAM_GB=0
 
-if command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null; then
+if [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ]; then
+    GPU_VENDOR="apple"
+    GPU_NAME=$(sysctl -n machdep.cpu.brand_string)
+elif command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null; then
     GPU_VENDOR="nvidia"
     GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
     GPU_VRAM_GB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | awk '{printf "%.0f", $1/1024}')
@@ -248,6 +255,7 @@ cd "$SCRIPT_DIR/backend"
 # A failed "venv" leaves a folder without pip behind, so look for pip itself.
 if [[ ! -x "venv/bin/pip" ]]; then
     command -v python3 &>/dev/null || error "Python 3 not found. Install Python 3.11 or newer, then run this script again."
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || error "$(python3 --version) is too old. Install Python 3.11 or newer (on a Mac: brew install python), then run this script again."
     python3 -m venv --clear venv || error "Could not create the Python environment. On Debian/Ubuntu: sudo apt install python3-venv, then run this script again."
     success "Virtual environment created"
 fi
@@ -361,6 +369,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
 	</array>
 	<key>WorkingDirectory</key>
 	<string>$SCRIPT_DIR/backend</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>

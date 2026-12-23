@@ -36,7 +36,7 @@ export OLLAMA_NUM_PARALLEL=1
 OLLAMA_PID=$(pgrep -x ollama)
 if [ -n "$OLLAMA_PID" ]; then
     running_cpu_only=false
-    tr '\0' '\n' < /proc/$OLLAMA_PID/environ 2>/dev/null | grep -q "OLLAMA_NUM_GPU=0" && running_cpu_only=true
+    [ -r "/proc/$OLLAMA_PID/environ" ] && tr '\0' '\n' < "/proc/$OLLAMA_PID/environ" | grep -q "OLLAMA_NUM_GPU=0" && running_cpu_only=true
     if [[ "$SAFE_MODE" == "1" && "$running_cpu_only" == "false" ]]; then
         echo "Restarting Ollama in CPU-only safe mode (RDNA4 workaround)..."
         pkill -x ollama
@@ -86,6 +86,8 @@ for _ in $(seq 60); do
 done
 if command -v xdg-open &>/dev/null; then
     xdg-open http://localhost:8081
+elif [ "$(uname -s)" = "Darwin" ]; then
+    open http://localhost:8081
 fi
 
 echo ""
