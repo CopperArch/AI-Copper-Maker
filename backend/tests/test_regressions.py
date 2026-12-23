@@ -1,0 +1,417 @@
+"""Regression tests: each one reproduces a bug that shipped at some point."""
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import backend_config
+import db
+import main
+from fastapi.testclient import TestClient
+
+
+class FakeServer:
+    """A local HTTP server that replies with pre-cut byte chunks, so a line or
+    a multi-byte character can be split across network reads on purpose."""
+
+    def __init__(self, chunks, status=200):
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                self.send_response(status)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for chunk in chunks:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                    self.wfile.flush()
+                    time.sleep(0.03)
+                self.wfile.write(b"0\r\n\r\n")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def __enter__(self):
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def split(data: bytes, *cuts):
+    edges = [0, *cuts, len(data)]
+    return [data[a:b] for a, b in zip(edges, edges[1:])]
+
+
+async def collect(gen, stop=None):
+    out = []
+    async for item in gen:
+        out.append(item)
+        if stop and stop(item):
+            break
+    return out
+
+
+class TempDbCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        patcher = patch.object(db, "DB_PATH", self.dir / "test.db")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.client = TestClient(main.app, base_url="http://127.0.0.1:8081")
+
+
+class ConversationTests(TempDbCase):
+    CONV = {"id": "1", "title": "A", "mode": "agent", "messages": [
+        {"role": "user", "content": "[file]\nhello", "displayText": "hello", "attachments": [{"filename": "a.txt"}]},
+        {"role": "tool_call", "name": "read_file", "arguments": {"path": "x"}},
+        {"role": "tool_result", "name": "read_file", "result": "data"},
+        {"role": "assistant", "content": "hi 👋"}]}
+
+    def test_messages_survive_a_reload(self):
+        self.client.post("/api/conversations", json=[self.CONV])
+        saved = self.client.get("/api/conversations").json()[0]
+        self.assertEqual(saved["messages"], self.CONV["messages"])
+        self.assertEqual(saved["mode"], "agent")
+
+    def test_saving_twice_does_not_duplicate_and_metadata_only_keeps_messages(self):
+        self.client.post("/api/conversations", json=[self.CONV])
+        self.client.post("/api/conversations", json=[self.CONV])
+        self.client.post("/api/conversations", json=[{"id": "1", "title": "Renamed"}])
+        saved = self.client.get("/api/conversations").json()[0]
+        self.assertEqual(saved["title"], "Renamed")
+        self.assertEqual(len(saved["messages"]), 4)
+
+    def test_saving_one_chat_leaves_the_others_dates_alone(self):
+        self.client.post("/api/conversations", json=[{"id": "old", "title": "old"}, {"id": "new", "title": "new"}])
+        conn = db.get_conn()
+        conn.execute("UPDATE sessions SET created_at = 100, updated_at = 100 WHERE id = 'old'")
+        conn.commit()
+        conn.close()
+        self.client.post("/api/conversations", json=[{"id": "old", "title": "old"}, {"id": "new", "title": "changed"}])
+        rows = {s["id"]: s for s in self.client.get("/api/conversations").json()}
+        self.assertEqual((rows["old"]["created_at"], rows["old"]["updated_at"]), (100, 100))
+
+    def test_agent_turn_stores_the_users_message(self):
+        async def turns(*args, **kwargs):
+            yield {"type": "tool_call", "name": "t", "arguments": {}}
+            yield {"type": "tool_result", "name": "t", "result": "r"}
+            yield {"type": "done", "content": "answer", "conversation": []}
+
+        with patch.object(main, "_agent_turns", turns):
+            self.client.post("/api/agent", json={"model": "m", "message": "question", "session_id": "s"})
+        messages = self.client.get("/api/conversations").json()[0]["messages"]
+        self.assertEqual([m["role"] for m in messages], ["user", "tool_call", "tool_result", "assistant"])
+        self.assertEqual(messages[0]["content"], "question")
+
+    def test_deleted_chats_do_not_come_back_from_the_old_json_file(self):
+        legacy = self.dir / "backend"
+        legacy.mkdir()
+        (self.dir / "conversations.json").write_text(json.dumps([{"id": "z", "title": "Z", "messages": []}]))
+        with patch.object(db, "__file__", str(legacy / "db.py")):
+            for expected in (["z"], []):
+                conn = db.init_db()
+                db._migrate_from_json(conn)
+                self.assertEqual([s["id"] for s in db.sessions_list(conn)], expected)
+                db.delete_session(conn, "z")
+                conn.close()
+
+    def test_summary_prompt_contains_the_conversation(self):
+        prompts = []
+
+        async def complete(model, messages, **kwargs):
+            prompts.append(messages[-1]["content"])
+            return "short"
+
+        with patch.object(main, "_llm_complete", complete):
+            result = asyncio.run(main._summarize("s", [{"role": "user", "content": "purple elephant"}], "m"))
+        self.assertEqual(result, "short")
+        self.assertIn("purple elephant", prompts[0])
+
+
+class StreamingTests(unittest.TestCase):
+    def test_openai_stream_survives_lines_and_characters_split_between_reads(self):
+        body = b"".join(b"data: " + json.dumps({"choices": [{"delta": {"content": t}}]}, ensure_ascii=False).encode() + b"\n\n"
+                        for t in ("Hello ", "wörld ", "👋"))
+        with FakeServer(split(body, 20, body.index("ö".encode()) + 1, len(body) - 12)) as server:
+            events = asyncio.run(collect(main._stream_openai_compatible_chat(server.url, "m", [])))
+        self.assertEqual("".join(e["content"] for e in events if e["type"] == "token"), "Hello wörld 👋")
+
+    def test_openai_stream_reports_http_errors(self):
+        with FakeServer([b'{"error": {"message": "model not loaded"}}'], status=404) as server:
+            with self.assertRaisesRegex(Exception, "model not loaded"):
+                asyncio.run(collect(main._stream_openai_compatible_chat(server.url, "m", [])))
+
+    def _agent(self, chunks, status=200, tool=None):
+        async def fake_tool(name, args, **kwargs):
+            (tool if tool is not None else []).append((name, args))
+            return "ok"
+
+        with FakeServer(chunks, status) as server, patch.object(main, "OLLAMA", server.url), \
+                patch.object(main, "execute_tool_dispatch", fake_tool):
+            return asyncio.run(collect(
+                main._agent_turns("m", [{"role": "user", "content": "hi"}], max_turns=1), None))
+
+    def test_ollama_stream_survives_lines_split_between_reads(self):
+        body = (json.dumps({"message": {"content": "Hellö "}}, ensure_ascii=False) + "\n"
+                + json.dumps({"message": {"content": "there"}, "done": True}) + "\n").encode()
+        events = self._agent(split(body, body.index("ö".encode()) + 1, len(body) - 9))
+        self.assertEqual(events[-1]["type"], "done")
+        self.assertEqual(events[-1]["content"], "Hellö there")
+
+    def test_ollama_native_tool_calls_run(self):
+        calls = []
+        body = json.dumps({"message": {"content": "", "tool_calls": [
+            {"function": {"name": "read_file", "arguments": {"path": "a.txt"}}}]}, "done": True}) + "\n"
+        self._agent([body.encode()], tool=calls)
+        self.assertEqual(calls, [("read_file", {"path": "a.txt"})])
+
+    def test_ollama_errors_are_shown(self):
+        events = self._agent([b'{"error": "model \'m\' not found"}\n'], status=404)
+        self.assertIn("not found", " ".join(str(e.get("content")) for e in events if e["type"] == "error"))
+
+
+class CodeRunnerTests(unittest.TestCase):
+    def run_python(self, code, timeout=10):
+        started = time.monotonic()
+        with patch.object(main, "_PYTHON_CMD_CACHE", sys.executable):
+            events = asyncio.run(asyncio.wait_for(
+                collect(main._execute_code_stream("python", code, timeout=timeout)), 20))
+        return events, time.monotonic() - started
+
+    def text(self, events, kind="stdout"):
+        return "".join(t for k, t in events if k == kind)
+
+    def test_runs_and_keeps_unicode(self):
+        events, _ = self.run_python("import random\nprint('héllo 👋')")
+        self.assertEqual(self.text(events).strip(), "héllo 👋", events)
+        self.assertEqual(events[-1], ("exit", 0))
+
+    def test_time_limit_applies_while_a_program_runs(self):
+        events, took = self.run_python("import time\nwhile True:\n    print('x', flush=True); time.sleep(0.2)", timeout=2)
+        self.assertLess(took, 8)
+        self.assertIn("timed out", self.text(events, "error"))
+        self.assertEqual(events[-1][0], "exit")
+
+    def test_lots_of_stderr_does_not_deadlock(self):
+        events, _ = self.run_python("import sys\nsys.stderr.write('e' * 300000 + '\\n')\nprint('finished')")
+        self.assertIn("finished", self.text(events))
+
+    def test_very_long_line(self):
+        events, _ = self.run_python("print('y' * 200000)")
+        self.assertEqual(len(self.text(events).strip()), 200000)
+
+
+class FileToolTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        for name, value in (("BASE_PROJECTS", str(self.home)), ("_humanize_enabled", lambda: False),
+                            ("_wide_scan_roots", lambda: [self.home])):
+            patcher = patch.object(main, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tool(self, name, **args):
+        return asyncio.run(main.execute_tool(name, args))
+
+    def test_write_file_is_utf8_with_plain_newlines(self):
+        self.tool("write_file", path="a.py", content="x = '→ 👋'\ny = 1\n")
+        self.assertEqual((self.home / "a.py").read_bytes(), "x = '→ 👋'\ny = 1\n".encode())
+
+    def test_edit_keeps_windows_line_endings(self):
+        (self.home / "a.txt").write_bytes(b"one\r\ntwo\r\nthree\r\n")
+        self.tool("edit_file", path="a.txt", old_string="one\ntwo", new_string="1\n2")
+        self.assertEqual((self.home / "a.txt").read_bytes(), b"1\r\n2\r\nthree\r\n")
+
+    def test_edit_refuses_files_it_would_corrupt(self):
+        original = "caf\xe9 one".encode("latin-1")
+        (self.home / "a.txt").write_bytes(original)
+        result = self.tool("edit_file", path="a.txt", old_string="one", new_string="two")
+        self.assertIn("Error", result)
+        self.assertEqual((self.home / "a.txt").read_bytes(), original)
+
+    def test_background_command_returns_promptly(self):
+        if os.name == "nt":
+            self.skipTest("POSIX shell syntax")
+        started = time.monotonic()
+        self.assertIn("started", self.tool("run_command", command="sleep 20 & echo started"))
+        self.assertLess(time.monotonic() - started, 8)
+
+    def test_searching_does_not_freeze_the_app(self):
+        def slow_walk(path):
+            time.sleep(0.6)
+            return iter(())
+
+        async def scenario():
+            worst, last = 0.0, time.monotonic()
+            task = asyncio.create_task(main.execute_tool("find_file", {"name": "zzz"}))
+            while not task.done():
+                await asyncio.sleep(0.01)
+                worst, last = max(worst, time.monotonic() - last), time.monotonic()
+            return worst
+
+        with patch.object(main, "_safe_rglob", slow_walk):
+            self.assertLess(asyncio.run(scenario()), 0.4)
+
+
+class MailTests(unittest.TestCase):
+    """Sequence numbers and UIDs differ on any mailbox that ever had a delete."""
+
+    ACCOUNT = {"imap_host": "h", "username": "u", "app_password": "p", "email": "e"}
+
+    class Imap:
+        capabilities = ("IMAP4REV1", "UIDPLUS")
+
+        def __init__(self, *args, **kwargs):
+            self.log = MailTests.log
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def login(self, *args):
+            pass
+
+        def list(self):
+            return "OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\HasNoChildren) "/" "Archive"']
+
+        def status(self, *args):
+            return "OK", [b'"x" (UNSEEN 0)']
+
+        def select(self, folder="INBOX", readonly=False):
+            self.log.append(("select", folder))
+            return "OK", [b"1"]
+
+        def search(self, *args):
+            return "OK", [b"1 2"]
+
+        def fetch(self, seq, what):
+            self.log.append(("fetch", seq, what))
+            return "OK", [(b"%s (UID 9%s FLAGS ())" % (seq, seq), b"Subject: s\r\n\r\nbody")]
+
+        def store(self, seq, *args):
+            self.log.append(("seq-store", seq, *args))
+            return "OK", []
+
+        def expunge(self):
+            self.log.append(("expunge",))
+            return "OK", []
+
+        def uid(self, command, *args):
+            self.log.append(("uid", command.upper(), *args))
+            if command.upper() == "SEARCH":
+                return "OK", [b"91 92"]
+            if command.upper() == "FETCH":
+                return "OK", [(b"2 (UID 92 FLAGS () BODY[] {20}", b"Subject: s\r\n\r\nbody"), b")"]
+            return "OK", []
+
+    def setUp(self):
+        MailTests.log = []
+        patcher = patch("imaplib.IMAP4_SSL", self.Imap)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_listing_returns_real_uids_without_marking_mail_read(self):
+        messages = main._imap_fetch(self.ACCOUNT, "INBOX", 1)
+        self.assertEqual([m["uid"] for m in messages], ["92"])
+        fetches = " ".join(str(entry) for entry in self.log if "FETCH" in str(entry).upper())
+        self.assertNotIn("RFC822", fetches)
+        self.assertIn("BODY.PEEK[]", fetches)
+
+    def test_delete_and_mark_read_use_the_uid(self):
+        main._imap_delete(self.ACCOUNT, "INBOX", "92")
+        main._imap_mark_read(self.ACCOUNT, "INBOX", "92")
+        self.assertFalse([entry for entry in self.log if entry[0] == "seq-store"], self.log)
+        self.assertEqual(len([e for e in self.log if e[:3] == ("uid", "STORE", "92")]), 2)
+
+    def test_folder_names_with_spaces_are_quoted(self):
+        main._imap_fetch(self.ACCOUNT, "[Gmail]/All Mail", 1)
+        self.assertIn(("select", '"[Gmail]/All Mail"'), self.log)
+
+    def test_autoconfig_reads_ssl_from_the_outgoing_server(self):
+        xml = """<c><incomingServer type="imap"><hostname>i</hostname><port>993</port><socketType>SSL</socketType></incomingServer>
+                 <outgoingServer type="smtp"><hostname>o</hostname><port>587</port><socketType>STARTTLS</socketType></outgoingServer></c>"""
+        self.assertFalse(main._parse_autoconfig_xml(xml)["smtp_ssl"])
+
+
+class SafetyTests(TempDbCase):
+    def test_other_websites_cannot_call_the_api(self):
+        evil = {"Origin": "https://evil.example"}
+        self.assertEqual(self.client.post("/api/conversations", json=[], headers=evil).status_code, 403)
+        self.assertEqual(self.client.get("/api/version", headers={"Host": "evil.example"}).status_code, 403)
+        same = {"Origin": "http://127.0.0.1:8081"}
+        self.assertEqual(self.client.post("/api/conversations", json=[], headers=same).status_code, 200)
+
+    def test_deleting_a_model_cannot_delete_the_whole_folder(self):
+        models = self.dir / ".lmstudio" / "models"
+        (models / "a").mkdir(parents=True)
+        with patch.object(Path, "home", return_value=self.dir):
+            result = asyncio.run(main.delete_model(".", provider="lmstudio"))
+        self.assertFalse(result["success"])
+        self.assertTrue((models / "a").exists())
+
+    def test_keys_from_the_environment_are_not_written_to_disk(self):
+        keys_file = self.dir / "api_keys.json"
+
+        async def accept(provider, key):
+            pass
+
+        with patch.object(main, "API_KEYS_FILE", keys_file), patch.object(main, "_test_cloud_key", accept), \
+                patch.dict(os.environ, {"OPENAI_API_KEY": "from-env"}):
+            asyncio.run(main.set_api_key(main.ApiKeyRequest(provider="anthropic", key="typed")))
+        self.assertEqual(json.loads(keys_file.read_text()), {"anthropic": "typed"})
+
+    def test_backend_defaults_are_not_changed_by_loading(self):
+        path = self.dir / "config.json"
+        path.write_text(json.dumps({"airllm": {"base_url": "http://changed"}}))
+        with patch.object(backend_config, "BACKEND_CONFIG_PATH", str(path)):
+            backend_config.load_backend_config()
+        self.assertNotEqual(backend_config.DEFAULT_BACKEND_CONFIG["airllm"]["base_url"], "http://changed")
+
+    def test_routine_deleted_while_running_stays_deleted(self):
+        path = self.dir / "routines.json"
+        main._save_json_list(path, [{"id": "r", "name": "n", "model": "m", "task": "t"}])
+
+        async def run(model, task):
+            main._save_json_list(path, [])
+            return {"success": True, "result": "", "tool_calls": []}
+
+        with patch.object(main, "ROUTINES_FILE", path), patch.object(main, "run_routine_task", run), \
+                patch.object(main, "_notify", lambda *a: None):
+            asyncio.run(main._execute_routine("r"))
+        self.assertEqual(json.loads(path.read_text()), [])
+
+    def test_backup_contains_the_chats(self):
+        import io
+        import zipfile
+        self.client.post("/api/conversations", json=[ConversationTests.CONV])
+        data = self.client.get("/api/backup/export").content
+        self.client.delete("/api/conversations/1")
+        archive = zipfile.ZipFile(io.BytesIO(data))
+        self.assertIn("conversations.json", archive.namelist())
+        only_chats = io.BytesIO()
+        with zipfile.ZipFile(only_chats, "w") as out:
+            out.writestr("conversations.json", archive.read("conversations.json"))
+        self.client.post("/api/backup/import", files={"file": ("b.zip", only_chats.getvalue())})
+        self.assertEqual(len(self.client.get("/api/conversations").json()[0]["messages"]), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

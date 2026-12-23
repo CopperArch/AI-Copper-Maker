@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import difflib
+import functools
+import html
 import glob
 import hashlib
 import imaplib
@@ -12,7 +14,6 @@ import re
 import shutil
 import smtplib
 import socket
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -38,12 +39,14 @@ from androguard.misc import AnalyzeAPK
 # it) — left alone this floods the uvicorn console on every APK analyzed.
 from loguru import logger as _apk_logger
 _apk_logger.remove()
-from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse, JSONResponse, Response, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from db import init_db, _migrate_from_json, get_conn, create_session as _db_create_session, get_session as _db_get_session, get_messages as _db_get_messages, save_message as _db_save_message, update_session_summary as _db_update_session_summary, update_session_usage as _db_update_session_usage, create_permission as _db_create_permission, get_permission as _db_get_permission, respond_permission as _db_respond_permission, get_pending_permissions as _db_get_pending_permissions, sessions_list as _db_sessions_list, delete_session as _db_delete_session
+import db
+from http_util import error_text, http_client, iter_lines, raise_for_stream
+from procs import kill_tree, spawn, stream_output
 
 logger = logging.getLogger(__name__)
 
@@ -57,13 +60,12 @@ scheduler: AsyncIOScheduler | None = None
 # keyed by run_id — see the "Project Run" section far below. Declared this
 # early because the lifespan shutdown handler needs to clean these up.
 RUNNING_PROJECT_RUNS: dict[str, dict] = {}
-DB_CONN: sqlite3.Connection | None = None
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global scheduler, DB_CONN
-    DB_CONN = init_db()
-    _migrate_from_json(DB_CONN)
+    global scheduler
+    with db.connection() as conn:
+        db._migrate_from_json(conn)
     scheduler = AsyncIOScheduler()
     scheduler.start()
     _load_and_schedule_routines()
@@ -101,8 +103,7 @@ async def lifespan(app: FastAPI):
     # (SIGABRT + coredump) under systemd during ordinary restarts.
     child_procs = [s.get("process") for s in RUNNING_PROJECT_RUNS.values()]
     for proc in child_procs:
-        if proc and proc.returncode is None:
-            proc.kill()
+        await kill_tree(proc)
     for client in _lsp_clients.values():
         try:
             if client.proc and client.proc.returncode is None:
@@ -123,8 +124,6 @@ async def lifespan(app: FastAPI):
                 pass
         except Exception:
             pass
-    if DB_CONN:
-        DB_CONN.close()
 
 app = FastAPI(title="AI Copper Maker", lifespan=lifespan)
 
@@ -720,11 +719,17 @@ def _python_cmd() -> str:
     ambiguity off the table on Linux/macOS), else fall back to python."""
     global _PYTHON_CMD_CACHE
     if _PYTHON_CMD_CACHE is None:
-        _PYTHON_CMD_CACHE = "python3" if shutil.which("python3") else "python"
+        if HOST_ENV["system"] == "Windows":
+            # Without a real install, `python` and `python3` still resolve on
+            # Windows — to Microsoft Store placeholders that run nothing. The
+            # Python running this app is always a working one.
+            _PYTHON_CMD_CACHE = sys.executable
+        else:
+            _PYTHON_CMD_CACHE = "python3" if shutil.which("python3") else "python"
     return _PYTHON_CMD_CACHE
 
 @app.get("/api/runtimes")
-async def check_runtimes():
+def check_runtimes():
     available = []
     for cmds, label in [
         (["node", "--version"], "node"),
@@ -740,7 +745,7 @@ async def check_runtimes():
             r = subprocess.run(cmds, capture_output=True, text=True, timeout=5)
             if r.returncode == 0:
                 available.append({"name": label, "version": r.stdout.strip()})
-        except FileNotFoundError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
     return {"runtimes": available}
 
@@ -752,7 +757,8 @@ async def check_runtimes():
 _CSPROJ_TEMPLATE = """<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>{framework}</TargetFramework>
+    <RollForward>Major</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <InvariantGlobalization>true</InvariantGlobalization>
@@ -767,7 +773,7 @@ _CSPROJ_TEMPLATE = """<Project Sdk="Microsoft.NET.Sdk">
 # own CLI uses) finds statement boundaries so multi-statement scripts with
 # semicolons inside string literals still split correctly.
 _SQL_HARNESS = """import sqlite3, sys
-sql = open(sys.argv[1]).read()
+sql = open(sys.argv[1], encoding="utf-8").read()
 conn = sqlite3.connect(":memory:")
 cur = conn.cursor()
 buf = ""
@@ -796,6 +802,20 @@ sys.exit(1 if had_error else 0)
 """
 
 
+@functools.lru_cache(maxsize=1)
+def _dotnet_framework() -> str:
+    """Target the installed SDK's own version: any other one has to be
+    downloaded first, or fails to start."""
+    try:
+        r = subprocess.run(["dotnet", "--version"], capture_output=True, text=True, timeout=20)
+        major = r.stdout.strip().split(".")[0]
+        if major.isdigit():
+            return f"net{major}.0"
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return "net8.0"
+
+
 def _lang_plan(language: str, tmp: str) -> dict | None:
     """Maps a Code Runner / execute_code language to a concrete build+run
     plan: the source filename to write `code` into, an optional compile argv
@@ -805,7 +825,7 @@ def _lang_plan(language: str, tmp: str) -> dict | None:
     /api/execute endpoint and the agent's execute_code tool so compiled-
     language handling only has to be right in one place. Returns None for an
     unrecognized language."""
-    bin_path = os.path.join(tmp, "prog")
+    bin_path = os.path.join(tmp, "prog.exe" if HOST_ENV["system"] == "Windows" else "prog")
     if language == "javascript":
         f = os.path.join(tmp, "code.js")
         return {"file": f, "compile": None, "run": ["node", f]}
@@ -823,13 +843,16 @@ def _lang_plan(language: str, tmp: str) -> dict | None:
         return {"file": f, "compile": ["rustc", "-O", f, "-o", bin_path], "run": [bin_path]}
     if language == "go":
         f = os.path.join(tmp, "code.go")
-        return {"file": f, "compile": None, "run": ["go", "run", f]}
+        return {"file": f, "compile": ["go", "build", "-o", bin_path, f], "run": [bin_path]}
     if language == "csharp":
         f = os.path.join(tmp, "Program.cs")
         return {
-            "file": f, "compile": None, "run": ["dotnet", "run", "--project", tmp,
-                                                 "--verbosity", "quiet"],
-            "extra_files": {os.path.join(tmp, "code.csproj"): _CSPROJ_TEMPLATE},
+            "file": f,
+            "compile": ["dotnet", "build", os.path.join(tmp, "code.csproj"), "-o", os.path.join(tmp, "out"),
+                        "--nologo", "-v", "quiet", "-clp:ErrorsOnly"],
+            "run": ["dotnet", os.path.join(tmp, "out", "code.dll")],
+            "extra_files": {os.path.join(tmp, "code.csproj"):
+                            _CSPROJ_TEMPLATE.format(framework=_dotnet_framework())},
         }
     if language == "sql":
         f = os.path.join(tmp, "code.sql")
@@ -850,87 +873,58 @@ async def _execute_code_stream(language: str, code: str, timeout: int = 30):
     command, then an exit."""
     tmp = tempfile.mkdtemp(prefix="llm-coder-")
     try:
-        plan = _lang_plan(language, tmp)
+        plan = await asyncio.to_thread(_lang_plan, language, tmp)
         if plan is None:
             yield ("error", f"Unsupported language: {language}\n")
             yield ("exit", 1)
             return
 
-        with open(plan["file"], "w") as fh:
-            fh.write(code)
-        for path, content in plan.get("extra_files", {}).items():
-            with open(path, "w") as fh:
-                fh.write(content)
+        for path, content in {plan["file"]: code, **plan.get("extra_files", {})}.items():
+            Path(path).write_text(content, encoding="utf-8", newline="\n")
 
-        run_env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-                   "HOME": os.environ.get("HOME", str(Path.home())),
-                   "TMPDIR": tempfile.gettempdir()}
-
-        compile_argv = plan.get("compile")
-        if compile_argv:
-            if shutil.which(compile_argv[0]) is None:
-                yield ("error", f"Runtime '{compile_argv[0]}' not found on this system\n")
+        # Compilers get longer than programs do: the first Go or C# build on
+        # a machine also builds their caches.
+        steps = [(plan["run"], timeout, "Execution")]
+        if plan.get("compile"):
+            steps.insert(0, (plan["compile"], max(timeout, 120), "Compilation"))
+        for argv, limit, step in steps:
+            command = shutil.which(argv[0])
+            if command is None:
+                yield ("error", f"Runtime '{argv[0]}' not found on this system\n")
                 yield ("exit", 1)
                 return
+            proc = await spawn(command, *argv[1:], stdin=asyncio.subprocess.DEVNULL,
+                               stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                               cwd=tmp, env=_code_env())
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    *compile_argv, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE, cwd=tmp, env=run_env,
-                )
-                out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+                async for item in stream_output(proc, limit):
+                    yield item
             except asyncio.TimeoutError:
-                proc.kill()
-                yield ("error", f"Compilation timed out ({timeout}s)\n")
+                yield ("error", f"{step} timed out ({limit}s)\n")
                 yield ("exit", 1)
                 return
-            if out:
-                yield ("stdout", out.decode(errors="replace"))
-            if err:
-                yield ("stderr", err.decode(errors="replace"))
             if proc.returncode != 0:
-                yield ("exit", proc.returncode)
-                return
-
-        run_argv = plan["run"]
-        if shutil.which(run_argv[0]) is None:
-            yield ("error", f"Runtime '{run_argv[0]}' not found on this system\n")
-            yield ("exit", 1)
-            return
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *run_argv, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, cwd=tmp, env=run_env,
-            )
-        except FileNotFoundError:
-            yield ("error", f"Runtime '{run_argv[0]}' not found\n")
-            yield ("exit", 1)
-            return
-
-        async def pipe_lines(stream, label):
-            while True:
-                line = await stream.readline()
-                if not line:
-                    break
-                yield (label, line.decode(errors="replace"))
-
-        try:
-            async for item in pipe_lines(proc.stdout, "stdout"):
-                yield item
-            async for item in pipe_lines(proc.stderr, "stderr"):
-                yield item
-            await asyncio.wait_for(proc.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            yield ("error", f"Execution timed out ({timeout}s)\n")
-            return
+                break
         yield ("exit", proc.returncode)
     except Exception as e:
         yield ("error", f"{e}\n")
         yield ("exit", 1)
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, tmp, ignore_errors=True)
+
+
+def _code_env() -> dict:
+    """The environment for code written by a model: what programs need to
+    start, and none of the API keys this process may hold."""
+    keep = ("PATH", "HOME", "LANG", "LC_ALL", "JAVA_HOME", "GOPATH", "GOCACHE", "DOTNET_ROOT",
+            "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE",
+            "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+            "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    env.setdefault("HOME", str(Path.home()))
+    return {**env, "TMPDIR": tempfile.gettempdir(), "PYTHONUTF8": "1", "DOTNET_NOLOGO": "1",
+            "DOTNET_CLI_TELEMETRY_OPTOUT": "1"}
 
 @app.post("/api/execute")
 async def execute_code(req: ExecuteRequest):
@@ -1075,16 +1069,15 @@ async def run_project(req: ProjectRunRequest):
         for attempt in range(MAX_INSTALL_REPAIR_ATTEMPTS):
             log_so_far = ""
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await spawn(
                     *_win_exec_args(install_cmd), cwd=str(project_dir),
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 )
-                async for line in _iter_lines(proc.stdout):
+                async for _, line in stream_output(proc, 300):
                     log_so_far += line
                     yield json.dumps({"type": "log", "text": line}) + "\n"
-                code = await asyncio.wait_for(proc.wait(), timeout=300)
+                code = proc.returncode
             except asyncio.TimeoutError:
-                proc.kill()
                 yield json.dumps({"type": "error", "text": "Install timed out after 5 minutes.\n"}) + "\n"
                 state["status"] = "error"
                 return
@@ -1130,22 +1123,21 @@ async def run_project(req: ProjectRunRequest):
                 ["npx", "--yes", "expo", "install", "@expo/webpack-config"],
             ):
                 try:
-                    web_deps_proc = await asyncio.create_subprocess_exec(
+                    web_deps_proc = await spawn(
                         *_win_exec_args(web_deps_cmd), cwd=str(project_dir),
                         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                     )
-                    async for line in _iter_lines(web_deps_proc.stdout):
+                    async for _, line in stream_output(web_deps_proc, 120):
                         yield json.dumps({"type": "log", "text": line}) + "\n"
-                    await asyncio.wait_for(web_deps_proc.wait(), timeout=120)
                 except asyncio.TimeoutError:
-                    web_deps_proc.kill()
+                    yield json.dumps({"type": "log", "text": "Installing web packages took too long, carrying on without them.\n"}) + "\n"
 
         if is_desktop:
             # Electron apps run as a real desktop window, not a browser URL.
             # CI=1 keeps npm tooling non-interactive; ELECTRON_OZONE_PLATFORM_HINT
             # lets Electron pick Wayland or X11 correctly on Wayland sessions.
             yield json.dumps({"type": "status", "status": "starting"}) + "\n"
-            server_proc = await asyncio.create_subprocess_exec(
+            server_proc = await spawn(
                 *_win_exec_args(["npx", "--yes", "electron", "."]),
                 cwd=str(project_dir),
                 stdin=asyncio.subprocess.PIPE,
@@ -1188,7 +1180,7 @@ async def run_project(req: ProjectRunRequest):
                      else ["npx", "--yes", "expo", "start", "--web", "--port", str(port)])
 
         yield json.dumps({"type": "status", "status": "starting"}) + "\n"
-        server_proc = await asyncio.create_subprocess_exec(
+        server_proc = await spawn(
             *_win_exec_args(start_cmd), cwd=str(project_dir),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -1235,8 +1227,7 @@ async def run_project(req: ProjectRunRequest):
             state["status"] = "error"
             exit_note = "" if server_proc.returncode is None else f" (process exited with code {server_proc.returncode})"
             yield json.dumps({"type": "error", "text": f"Dev server didn't report a ready URL in time{exit_note}.\n"}) + "\n"
-            if server_proc.returncode is None:
-                server_proc.kill()
+            await kill_tree(server_proc)
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
 
@@ -1246,12 +1237,7 @@ async def stop_project_run(run_id: str):
     if not state:
         raise HTTPException(404, "No such run")
     proc = state.get("process")
-    if proc and proc.returncode is None:
-        proc.terminate()
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except asyncio.TimeoutError:
-            proc.kill()
+    await kill_tree(proc)
     del RUNNING_PROJECT_RUNS[run_id]
     return {"ok": True}
 
@@ -1286,47 +1272,37 @@ async def build_apk(req: BuildApkRequest):
         if not (project_dir / "eas.json").exists():
             yield json.dumps({"type": "status", "status": "configuring"}) + "\n"
             try:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await spawn(
                     *_win_exec_args(["npx", "--yes", "eas-cli", "build:configure", "-p", "android"]),
                     cwd=str(project_dir), env=env,
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 )
-                async for line in _iter_lines(proc.stdout):
+                async for _, line in stream_output(proc, 180):
                     yield json.dumps({"type": "log", "text": line}) + "\n"
-                await asyncio.wait_for(proc.wait(), timeout=60)
             except asyncio.TimeoutError:
-                proc.kill()
                 yield json.dumps({"type": "error", "text": "eas build:configure timed out.\n"}) + "\n"
                 return
 
         yield json.dumps({"type": "status", "status": "building"}) + "\n"
         try:
             # stdout stays pure JSON in --json mode; stderr (warnings,
-            # progress) is drained separately and shown after — merging the
+            # progress) is kept apart — merging the
             # two made full_output.index("[") grab the first "[" in any
             # warning line, breaking the URL parse on successful builds.
-            proc = await asyncio.create_subprocess_exec(
+            proc = await spawn(
                 *_win_exec_args(["npx", "--yes", "eas-cli", "build", "-p", "android", "-e", "preview",
                 "--non-interactive", "--wait", "--json"]),
                 cwd=str(project_dir), env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             output_lines = []
-            stderr_lines = []
-            async def _drain_stderr():
-                async for line in _iter_lines(proc.stderr):
-                    stderr_lines.append(line)
-            err_task = asyncio.create_task(_drain_stderr())
-            async for line in _iter_lines(proc.stdout):
-                output_lines.append(line)
-                yield json.dumps({"type": "log", "text": line}) + "\n"
-            await err_task
-            for line in stderr_lines:
-                yield json.dumps({"type": "log", "text": "[stderr] " + line}) + "\n"
-            code = await asyncio.wait_for(proc.wait(), timeout=1800)
+            async for label, text in stream_output(proc, 3600):
+                if label == "stdout":
+                    output_lines.append(text)
+                yield json.dumps({"type": "log", "text": ("[stderr] " if label == "stderr" else "") + text}) + "\n"
+            code = proc.returncode
         except asyncio.TimeoutError:
-            proc.kill()
-            yield json.dumps({"type": "error", "text": "Build timed out after 30 minutes.\n"}) + "\n"
+            yield json.dumps({"type": "error", "text": "Build timed out after 60 minutes.\n"}) + "\n"
             return
 
         if code != 0:
@@ -1349,7 +1325,7 @@ async def build_apk(req: BuildApkRequest):
         yield json.dumps({"type": "status", "status": "downloading"}) + "\n"
         dest = project_dir / f"{project_dir.name}.apk"
         try:
-            async with httpx.AsyncClient(timeout=300, follow_redirects=True) as client:
+            async with http_client(timeout=300, follow_redirects=True) as client:
                 async with client.stream("GET", apk_url) as r:
                     with open(dest, "wb") as f:
                         async for chunk in r.aiter_bytes():
@@ -1637,7 +1613,7 @@ async def health():
     lmstudio_ok = False
     llama_cpp_ok = False
     airllm_ok = False
-    async with httpx.AsyncClient(timeout=3) as client:
+    async with http_client(timeout=3) as client:
         try:
             r = await client.get(f"{OLLAMA}/api/tags")
             ollama_ok = r.status_code == 200
@@ -1771,7 +1747,7 @@ async def _ddg_html_search(query: str, max_results: int) -> list[dict] | None:
     import urllib.parse
     encoded = urllib.parse.quote(query)
     url = f"https://html.duckduckgo.com/html/?q={encoded}"
-    async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+    async with http_client(timeout=15, follow_redirects=True) as client:
         client.headers.update({"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"})
         r = await client.get(url)
     results = []
@@ -1795,7 +1771,7 @@ async def _ddg_instant_answer_search(query: str, max_results: int) -> list[dict]
     confirmed live to keep working while html/lite were both blocked.
     Narrower coverage (abstracts/related topics, not full web results)."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.get("https://api.duckduckgo.com/",
                                   params={"q": query, "format": "json", "no_html": 1, "skip_disambig": 1})
             # Confirmed live: this API returns 202 Accepted (not 200) even
@@ -1826,7 +1802,7 @@ async def _wikipedia_search(query: str, max_results: int) -> list[dict]:
     ("current count of moons for each planet…"), which silently disabled this
     fallback precisely when a factual question needed it — confirmed live."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             # Wikipedia's API rejects requests with no identifying User-Agent
             # (confirmed live: 403 "Please set a user-agent and respect our
             # robot policy" against httpx's default UA) — required by their
@@ -1891,7 +1867,7 @@ async def generate_image(req: ImageGenRequest):
     if req.model:
         model = req.model
     else:
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with http_client(timeout=5) as client:
             try:
                 r = await client.get(f"{OLLAMA}/api/tags")
                 # Prefer models that actually generate images; vision-
@@ -1913,7 +1889,7 @@ async def generate_image(req: ImageGenRequest):
 
     async def stream():
         try:
-            async with httpx.AsyncClient(timeout=120) as client:
+            async with http_client(timeout=120) as client:
                 async with client.stream(
                     "POST", f"{OLLAMA}/api/generate",
                     json={"model": model, "prompt": prompt, "stream": True}
@@ -1953,7 +1929,7 @@ async def generate_image_openrouter(req: ImageEditRequest):
         body["input_references"] = [{"type": "image_url", "image_url": {"url": req.image_b64}}]
 
     try:
-        async with httpx.AsyncClient(timeout=120) as client:
+        async with http_client(timeout=120) as client:
             r = await client.post(
                 "https://openrouter.ai/api/v1/images",
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -2551,7 +2527,7 @@ def _cosine_sim(a: list, b: list) -> float:
     return dot / (norm_a * norm_b)
 
 async def _embed_texts(model: str, texts: list) -> list:
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with http_client(timeout=120) as client:
         r = await client.post(f"{OLLAMA}/api/embed", json={"model": model, "input": texts})
         r.raise_for_status()
         return r.json().get("embeddings", [])
@@ -3169,7 +3145,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
 
         elif name == "generate_image":
             prompt = args.get("prompt", "")
-            async with httpx.AsyncClient(timeout=5) as client:
+            async with http_client(timeout=5) as client:
                 try:
                     r = await client.get(f"{OLLAMA}/api/tags")
                     # Same preference as /api/generate-image: generation-
@@ -3184,7 +3160,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
                     model = ""
             if not model:
                 return "No vision model available. Pull one (e.g. llava:7b) with: ollama pull llava:7b"
-            async with httpx.AsyncClient(timeout=120) as client:
+            async with http_client(timeout=120) as client:
                 async with client.stream(
                     "POST", f"{OLLAMA}/api/generate",
                     json={"model": model, "prompt": f"Create an image of: {prompt}", "stream": False}
@@ -3498,7 +3474,7 @@ async def refresh_models():
 
 @app.get("/api/models")
 async def list_models():
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with http_client(timeout=10) as client:
         try:
             r = await client.get(f"{OLLAMA}/api/tags")
             data = r.json()
@@ -3511,7 +3487,7 @@ async def list_models():
 async def list_models_details():
     """Per-model context_length, used by the frontend to turn a raw token
     count into a percentage of the context window."""
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with http_client(timeout=10) as client:
         try:
             r = await client.get(f"{OLLAMA}/api/tags")
             data = r.json()
@@ -3525,7 +3501,7 @@ async def list_models_details():
 
 @app.get("/api/models/lmstudio")
 async def list_lmstudio_models():
-    async with httpx.AsyncClient(timeout=5) as client:
+    async with http_client(timeout=5) as client:
         try:
             r = await client.get(f"{LMSTUDIO}/v1/models")
             data = r.json()
@@ -3538,7 +3514,7 @@ async def list_llama_cpp_models():
     # llama-server's /v1/models entries carry the id under "model"/"name"
     # (OpenAI-compatible servers use "id") — fall back across all three,
     # otherwise the Models tab's llama-cpp list is always empty.
-    async with httpx.AsyncClient(timeout=5) as client:
+    async with http_client(timeout=5) as client:
         try:
             r = await client.get(f"{LLAMA_CPP}/v1/models")
             data = r.json()
@@ -3552,7 +3528,7 @@ async def list_airllm_models():
     """The one model currently loaded into the AirLLM server (empty list
     when the server is down or idle) — the Models tab's AirLLM section and
     the model dropdown both key off this."""
-    async with httpx.AsyncClient(timeout=5) as client:
+    async with http_client(timeout=5) as client:
         try:
             r = await client.get(f"{AIRLLM}/v1/models")
             data = r.json()
@@ -3571,7 +3547,7 @@ async def load_airllm_model(req: AirLLMLoadRequest):
     local checkpoint path) — the first load downloads and splits the
     weights into per-layer shards, which can take a while; poll
     /api/models/airllm/status until `loading` is null."""
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with http_client(timeout=30) as client:
         try:
             r = await client.post(f"{AIRLLM}/v1/airllm/load",
                                   json={"model": req.model, "max_seq_len": req.max_seq_len,
@@ -3584,7 +3560,7 @@ async def load_airllm_model(req: AirLLMLoadRequest):
 
 @app.post("/api/models/airllm/unload")
 async def unload_airllm_model():
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with http_client(timeout=30) as client:
         try:
             r = await client.post(f"{AIRLLM}/v1/airllm/unload")
         except Exception:
@@ -3593,7 +3569,7 @@ async def unload_airllm_model():
 
 @app.get("/api/models/airllm/status")
 async def airllm_status():
-    async with httpx.AsyncClient(timeout=5) as client:
+    async with http_client(timeout=5) as client:
         try:
             r = await client.get(f"{AIRLLM}/health")
             return r.json()
@@ -3613,7 +3589,7 @@ async def _ensure_airllm_model_loaded(model_id: str):
     nothing useful is loaded and polls /health until the sidecar is done.
     Sidecar errors surface as HTTPExceptions with the sidecar's own text."""
     deadline = time.monotonic() + _AIRLLM_LOAD_WAIT_SECONDS
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with http_client(timeout=30) as client:
         while True:
             try:
                 h = (await client.get(f"{AIRLLM}/health")).json()
@@ -3672,7 +3648,7 @@ async def _airllm_repo_size_bytes(model_id: str):
     if cached is not None:
         return cached
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.get(f"https://huggingface.co/api/models/{model_id}")
             if r.status_code == 200:
                 used = int(r.json().get("usedStorage") or 0)
@@ -3701,7 +3677,7 @@ async def airllm_catalog():
     status = await airllm_status()
     installed = []
     if status.get("ok"):
-        async with httpx.AsyncClient(timeout=5) as client:
+        async with http_client(timeout=5) as client:
             try:
                 r = await client.get(f"{AIRLLM}/v1/airllm/installed")
                 installed = r.json().get("installed", [])
@@ -3745,7 +3721,7 @@ async def download_airllm_model(req: AirLLMDownloadRequest):
                                  f"{size * 1.35 / 1024 ** 3:.0f} GB free (download + split shards) "
                                  f"but the model cache volume has {free / 1024 ** 3:.0f} GB free. "
                                  f"Free up space or pick a smaller model.")
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with http_client(timeout=30) as client:
         try:
             r = await client.post(f"{AIRLLM}/v1/airllm/download", json={"model": req.model})
         except Exception:
@@ -3807,7 +3783,7 @@ async def search_models(q: str, provider: str = "all"):
 
     if provider in ("all", "ollama"):
         try:
-            async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+            async with http_client(timeout=10, follow_redirects=True) as client:
                 r = await client.get(f"https://ollama.com/search", params={"q": q},
                                       headers={"User-Agent": "Mozilla/5.0"})
             # Each result is <li x-test-model>...<a href="/name">...</a></li>;
@@ -3834,7 +3810,7 @@ async def search_models(q: str, provider: str = "all"):
     # second GGUF source to distinguish it from.
     if provider in ("all", "huggingface", "lmstudio"):
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with http_client(timeout=10) as client:
                 r = await client.get("https://huggingface.co/api/models", params={
                     "search": q, "filter": "gguf", "limit": 15,
                     "sort": "downloads", "direction": "-1",
@@ -3852,7 +3828,7 @@ async def search_models(q: str, provider: str = "all"):
 
     if provider in ("all", "modelscope"):
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with http_client(timeout=10) as client:
                 r = await client.get("https://www.modelscope.cn/openapi/v1/models", params={
                     "search": q, "page_number": 1, "page_size": 15,
                 })
@@ -3887,7 +3863,7 @@ async def check_model_update(model: str):
     if "/" in model and model.split("/", 1)[0] in CLOUD_PROVIDERS:
         raise HTTPException(400, "Cloud models can't be checked against the Ollama registry")
 
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with http_client(timeout=10) as client:
         try:
             r = await client.get(f"{OLLAMA}/api/tags")
             local = next((m.get("digest") for m in r.json().get("models", [])
@@ -3906,7 +3882,7 @@ async def check_model_update(model: str):
         path = "library/" + path
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with http_client(timeout=15) as client:
             rm = await client.get(
                 f"https://registry.ollama.ai/v2/{path}/manifests/{tag}",
                 headers={"Accept": "application/vnd.docker.distribution.manifest.v2+json, "
@@ -3935,7 +3911,7 @@ async def _modelscope_gguf_download(repo_id: str):
     GET /api/v1/models/{repo_id}/repo/files and raw download at
     GET /api/v1/models/{repo_id}/repo?Revision=...&FilePath=...— both public,
     no auth token required for a public repo."""
-    async with httpx.AsyncClient(timeout=20) as client:
+    async with http_client(timeout=20) as client:
         try:
             r = await client.get(
                 f"https://www.modelscope.cn/api/v1/models/{repo_id}/repo/files",
@@ -3959,7 +3935,7 @@ async def _modelscope_gguf_download(repo_id: str):
     tmp_file = dest_file.with_suffix(dest_file.suffix + ".part")
 
     try:
-        async with httpx.AsyncClient(timeout=None) as client:
+        async with http_client(timeout=None) as client:
             async with client.stream(
                 "GET", f"https://www.modelscope.cn/api/v1/models/{repo_id}/repo",
                 params={"Revision": "master", "FilePath": file_path},
@@ -4036,7 +4012,7 @@ async def pull_model(req: PullRequest):
         return StreamingResponse(stream_lmstudio(), media_type="application/x-ndjson")
 
     async def stream():
-        async with httpx.AsyncClient(timeout=600) as client:
+        async with http_client(timeout=600) as client:
             async with client.stream("POST", f"{OLLAMA}/api/pull",
                                      json={"name": req.model}) as r:
                 async for line in r.aiter_lines():
@@ -4079,7 +4055,7 @@ async def delete_model(model_name: str, provider: str = "ollama"):
         _invalidate_rankings_cache()
         return {"success": True}
 
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with http_client(timeout=30) as client:
         r = await client.request("DELETE", f"{OLLAMA}/api/delete",
                                  json={"name": model_name})
         if r.status_code == 200:
@@ -4106,7 +4082,7 @@ async def _test_cloud_key(provider: str, key: str) -> None:
     to confirm the key actually authenticates — same reasoning as the email/
     calendar checks: a bad key should fail loudly here, not silently save and
     only surface as a confusing error the next time someone tries to chat."""
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with http_client(timeout=10) as client:
         if provider == "anthropic":
             r = await client.get("https://api.anthropic.com/v1/models",
                                   headers={"x-api-key": key, "anthropic-version": "2023-06-01"})
@@ -4283,7 +4259,7 @@ async def cloud_model_details():
     # Anthropic: fetch models when key is configured
     if keys.get("anthropic"):
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with http_client(timeout=10) as client:
                 r = await client.get("https://api.anthropic.com/v1/models",
                                       headers={"x-api-key": keys["anthropic"], "anthropic-version": "2023-06-01"})
                 if r.status_code == 200:
@@ -4308,7 +4284,7 @@ async def cloud_model_details():
     # OpenAI: fetch models when key is configured
     if keys.get("openai"):
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with http_client(timeout=10) as client:
                 r = await client.get("https://api.openai.com/v1/models",
                                       headers={"Authorization": f"Bearer {keys['openai']}"})
                 if r.status_code == 200:
@@ -4332,7 +4308,7 @@ async def cloud_model_details():
     # Google: fetch models when key is configured
     if keys.get("google"):
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with http_client(timeout=10) as client:
                 r = await client.get("https://generativelanguage.googleapis.com/v1beta/models",
                                       params={"key": keys["google"]})
                 if r.status_code == 200:
@@ -4396,7 +4372,7 @@ async def get_model_staleness():
 async def _fetch_ollama_pulls(model_name: str) -> int:
     """Scrape ollama.com search results for pull count of a model name."""
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with http_client(timeout=8) as client:
             r = await client.get("https://ollama.com/search", params={"q": model_name})
             txt = r.text
             # look for patterns like "1.2k downloads" or "1,234 downloads"
@@ -4413,7 +4389,7 @@ async def _fetch_ollama_pulls(model_name: str) -> int:
 async def _fetch_hf_model_meta(model_id: str) -> dict:
     """Fetch Hugging Face model metadata: downloads and likes."""
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with http_client(timeout=8) as client:
             r = await client.get(f"https://huggingface.co/api/models/{model_id}")
             if r.status_code == 200:
                 j = r.json()
@@ -4430,7 +4406,7 @@ async def _fetch_hf_model_meta(model_id: str) -> dict:
 async def _fetch_openrouter_models_with_pricing() -> dict:
     """Fetch all OpenRouter models with pricing, returns {model_id: {"input_per_mtok": float, "output_per_mtok": float, "is_free": bool, "label": str}}."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.get("https://openrouter.ai/api/v1/models")
             if r.status_code == 200:
                 data = r.json().get("data", [])
@@ -4481,7 +4457,7 @@ OPENROUTER_PRICING_CACHE_FILE = Path(__file__).parent.parent / "openrouter_prici
 async def _fetch_openrouter_models() -> list:
     """Fetch public OpenRouter models API — returns model list with pricing/context."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.get("https://openrouter.ai/api/v1/models")
             if r.status_code == 200:
                 return r.json().get("data", [])
@@ -4495,7 +4471,7 @@ NANOGPT_PRICING_CACHE_FILE = Path(__file__).parent.parent / "nanogpt_pricing_cac
 async def _fetch_nanogpt_models_with_pricing() -> dict:
     """Fetch all NanoGPT models with pricing, returns {model_id: {"input_per_mtok": float, "output_per_mtok": float, "is_free": bool, "label": str}}."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.get("https://nano-gpt.com/api/models")
             if r.status_code != 200:
                 return {}
@@ -4528,7 +4504,7 @@ HAIMAKER_PRICING_CACHE_FILE = Path(__file__).parent.parent / "haimaker_pricing_c
 async def _fetch_haimaker_models_with_pricing() -> dict:
     """Fetch all Haimaker models with pricing, returns {model_group: {"input_per_mtok": float, "output_per_mtok": float, "is_free": bool, "label": str}}."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.get("https://api.haimaker.ai/public/model_hub")
             if r.status_code != 200:
                 return {}
@@ -4600,7 +4576,7 @@ async def _fetch_opencodezen_models_with_pricing() -> dict:
     (see https://opencode.ai/docs/zen/). Re-check this rule if Big Pickle's
     free period ends or Zen changes its naming."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.get("https://opencode.ai/zen/v1/models")
             if r.status_code != 200:
                 return {}
@@ -4638,7 +4614,7 @@ async def _fetch_groq_models_with_pricing() -> dict:
     if not api_key:
         return {}
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.get("https://api.groq.com/openai/v1/models",
                                   headers={"Authorization": f"Bearer {api_key}"})
             if r.status_code != 200:
@@ -4673,7 +4649,7 @@ async def _provider_live_model_ids(provider: str, key: str) -> set | None:
     can tell "couldn't verify" apart from "verified, and it's genuinely
     gone", and never flag a false staleness warning from a fetch failure."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             if provider == "anthropic":
                 r = await client.get("https://api.anthropic.com/v1/models",
                                       headers={"x-api-key": key, "anthropic-version": "2023-06-01"})
@@ -4777,7 +4753,7 @@ async def _validate_catalog() -> list:
     openrouter_entries = [c for c in CATALOG if c["provider"] == "openrouter"]
 
     unavailable = []
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with http_client(timeout=10) as client:
         results = await asyncio.gather(
             *(_ollama_manifest_exists(c["name"], client) for c in ollama_entries)
         )
@@ -4900,7 +4876,7 @@ async def list_model_rankings():
 
     # ── 1. Local models: use Ollama installed models + pull counts ──
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with http_client(timeout=8) as client:
             r = await client.get(f"{OLLAMA}/api/tags")
             ollama_data = r.json().get("models", [])
     except Exception:
@@ -4935,7 +4911,7 @@ async def list_model_rankings():
     # coding_score alone (no popularity term) — still enough to place it
     # correctly relative to everything else in the Local section.
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
+        async with http_client(timeout=8) as client:
             r = await client.get(f"{LMSTUDIO}/v1/models")
             lmstudio_ids = [m["id"] for m in r.json().get("data", [])]
     except Exception:
@@ -5139,7 +5115,7 @@ async def _call_anthropic(model: str, messages: list, system: str, api_key: str)
                 cloud_msgs[i] = {"role": m["role"], "content": [
                     {"type": "text", "text": m["content"], "cache_control": {"type": "ephemeral"}}
                 ]}
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with http_client(timeout=120) as client:
         r = await client.post(
             "https://api.anthropic.com/v1/messages",
             headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
@@ -5167,7 +5143,7 @@ async def _call_openai(model: str, messages: list, system: str, api_key: str) ->
     # stable prefix (system first — which is already how we send it), so there
     # is nothing to opt into; the response reports how many tokens hit the
     # cache and they bill at the discounted rate automatically.
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with http_client(timeout=120) as client:
         r = await client.post(
             "https://api.openai.com/v1/chat/completions",
             headers={"Authorization": f"Bearer {api_key}", "content-type": "application/json"},
@@ -5194,7 +5170,7 @@ async def _call_gemini(model: str, messages: list, system: str, api_key: str) ->
     # Gemini 2.x does implicit context caching server-side on stable prefixes
     # — nothing to configure; the response reports cachedContentTokenCount and
     # those tokens bill at the discounted rate.
-    async with httpx.AsyncClient(timeout=120) as client:
+    async with http_client(timeout=120) as client:
         r = await client.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
             params={"key": api_key},
@@ -5290,7 +5266,7 @@ def _free_llm_api_live_pricing_fetcher(provider: str, base_url: str):
         if not api_key:
             return {}
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with http_client(timeout=10) as client:
                 r = await client.get(f"{base_url}/models", headers={"Authorization": f"Bearer {api_key}"})
                 if r.status_code != 200:
                     return {}
@@ -5387,7 +5363,7 @@ async def _call_openai_compatible_cloud(provider: str, model: str, messages: lis
         # oversubscribed upstream pool and 429 under load fairly routinely —
         # that's almost always transient congestion, not this account's own
         # rate limit, so retry with backoff before giving up on this model.
-        async with httpx.AsyncClient(timeout=120) as client:
+        async with http_client(timeout=120) as client:
             for attempt in range(max_attempts):
                 r = await client.post(
                     f"{base_url}/chat/completions",
@@ -5549,73 +5525,72 @@ async def _stream_openai_compatible_chat(base_url: str, model_id: str, messages:
         completed call emitted as tool_use_stop after the stream ends.
     """
     _pending_tool_calls = {}  # tool_call index -> {"id", "name", "input"}
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with http_client(timeout=timeout) as client:
         async with client.stream(
             "POST", f"{base_url}/v1/chat/completions",
             json={"model": model_id, "messages": messages, "stream": True,
                   "temperature": 0.2, "stream_options": {"include_usage": True}}
         ) as r:
-            async for chunk in r.aiter_bytes():
-                for line in chunk.decode(errors="replace").split("\n"):
-                    line = line.strip()
-                    if not line.startswith("data:"):
+            await raise_for_stream(r)
+            async for line in iter_lines(r):
+                line = line.strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[len("data:"):].strip()
+                if payload == "[DONE]" or not payload:
+                    continue
+                try:
+                    data = json.loads(payload)
+                except json.JSONDecodeError:
+                    continue
+                choices = data.get("choices")
+                # OpenAI-compatible servers can answer HTTP 200 with
+                # a stream whose terminal chunk carries an engine/API
+                # error instead of choices (LM Studio's llama.cpp
+                # engine does this when the prompt exceeds the
+                # server's context size). Raising stops the reply
+                # coming back silently empty.
+                if isinstance(data, dict) and data.get("error"):
+                    raise RuntimeError(str(data["error"]))
+                if not isinstance(choices, list):
+                    choices = [choices] if choices else []
+                for choice in choices:
+                    if not isinstance(choice, dict):
                         continue
-                    payload = line[len("data:"):].strip()
-                    if payload == "[DONE]" or not payload:
-                        continue
-                    try:
-                        data = json.loads(payload)
-                    except json.JSONDecodeError:
-                        continue
-                    choices = data.get("choices")
-                    # OpenAI-compatible servers can answer HTTP 200 with
-                    # a stream whose terminal chunk carries an engine/API
-                    # error instead of choices (LM Studio's llama.cpp
-                    # engine does this when the prompt exceeds the
-                    # server's context size). Raising stops the reply
-                    # coming back silently empty.
-                    if isinstance(data, dict) and data.get("error"):
-                        raise RuntimeError(str(data["error"]))
-                    if not isinstance(choices, list):
-                        choices = [choices] if choices else []
-                    for choice in choices:
-                        if not isinstance(choice, dict):
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content")
+                    if content:
+                        yield {"type": "token", "content": content}
+                    # OpenAI-compatible servers stream tool calls with
+                    # incremental function.arguments fragments keyed by
+                    # the tool_call's index — accumulate them per index.
+                    for tc in delta.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
                             continue
-                        delta = choice.get("delta") or {}
-                        content = delta.get("content")
-                        if content:
-                            yield {"type": "token", "content": content}
-                        # OpenAI-compatible servers stream tool calls with
-                        # incremental function.arguments fragments keyed by
-                        # the tool_call's index — accumulate them per index.
-                        for tc in delta.get("tool_calls") or []:
-                            if not isinstance(tc, dict):
-                                continue
-                            tc_index = tc.get("index", 0)
-                            fn = tc.get("function") or {}
-                            state = _pending_tool_calls.setdefault(
-                                tc_index, {"id": "", "name": "", "input": ""})
-                            if tc.get("id"):
-                                state["id"] = tc["id"]
-                            # OpenAI carries the name in function.name; some
-                            # servers (and this repo's test fixtures) put it
-                            # on the tool_call object itself.
-                            tc_name = fn.get("name") or tc.get("name")
-                            if tc_name:
-                                state["name"] = tc_name
-                                yield {"type": "tool_use_start",
-                                       "name": state["name"],
-                                       "id": state["id"] or state["name"]}
-                            args_frag = fn.get("arguments")
-                            if args_frag:
-                                state["input"] += args_frag
-                                yield {"type": "tool_use_delta",
-                                       "id": state["id"] or state["name"],
-                                       "input": args_frag}
-                    usage_field = data.get("usage")
-                    if usage_field:
-                        from main import _normalize_provider_usage
-                        yield {"type": "usage", "usage": _normalize_provider_usage(usage_field)}
+                        tc_index = tc.get("index", 0)
+                        fn = tc.get("function") or {}
+                        state = _pending_tool_calls.setdefault(
+                            tc_index, {"id": "", "name": "", "input": ""})
+                        if tc.get("id"):
+                            state["id"] = tc["id"]
+                        # OpenAI carries the name in function.name; some
+                        # servers (and this repo's test fixtures) put it
+                        # on the tool_call object itself.
+                        tc_name = fn.get("name") or tc.get("name")
+                        if tc_name:
+                            state["name"] = tc_name
+                            yield {"type": "tool_use_start",
+                                   "name": state["name"],
+                                   "id": state["id"] or state["name"]}
+                        args_frag = fn.get("arguments")
+                        if args_frag:
+                            state["input"] += args_frag
+                            yield {"type": "tool_use_delta",
+                                   "id": state["id"] or state["name"],
+                                   "input": args_frag}
+                usage_field = data.get("usage")
+                if usage_field:
+                    yield {"type": "usage", "usage": _normalize_provider_usage(usage_field)}
     for state in _pending_tool_calls.values():
         yield {"type": "tool_use_stop",
                "id": state["id"] or state["name"],
@@ -5651,14 +5626,14 @@ async def _llm_complete(model: str, messages: list, timeout: int = 120) -> str:
         text, _usage = await _call_cloud_model(model, convo, system)
         return text
     if _is_lmstudio_model(model):
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with http_client(timeout=timeout) as client:
             r = await client.post(f"{LMSTUDIO}/v1/chat/completions",
                                    json={"model": model.split("/", 1)[1], "messages": messages, "stream": False})
             r.raise_for_status()
             choices = r.json().get("choices") or [{}]
             return (choices[0].get("message") or {}).get("content", "")
     if _is_llama_cpp_model(model):
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with http_client(timeout=timeout) as client:
             r = await client.post(f"{LLAMA_CPP}/v1/chat/completions",
                                    json={"model": model.split("/", 1)[1], "messages": messages, "stream": False})
             r.raise_for_status()
@@ -5666,13 +5641,13 @@ async def _llm_complete(model: str, messages: list, timeout: int = 120) -> str:
             return (choices[0].get("message") or {}).get("content", "")
     if _is_airllm_model(model):
         await _ensure_airllm_model_loaded(model.split("/", 1)[1])
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with http_client(timeout=timeout) as client:
             r = await client.post(f"{AIRLLM}/v1/chat/completions",
                                    json={"model": model.split("/", 1)[1], "messages": messages, "stream": False})
             r.raise_for_status()
             choices = r.json().get("choices") or [{}]
             return (choices[0].get("message") or {}).get("content", "")
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with http_client(timeout=timeout) as client:
         r = await client.post(f"{OLLAMA}/api/chat", json={"model": model, "messages": messages, "stream": False})
         r.raise_for_status()
         return r.json().get("message", {}).get("content", "")
@@ -5768,7 +5743,7 @@ async def _stream_chat_ndjson(model: str, messages: list, timeout: int = 600):
             yield json.dumps({"error": "Local model server error: " + str(e)}).encode()
         return
     try:
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with http_client(timeout=timeout) as client:
             async with client.stream("POST", f"{OLLAMA}/api/chat",
                                       json={"model": model, "messages": messages, "stream": True}) as r:
                 async for chunk in r.aiter_bytes():
@@ -6279,7 +6254,7 @@ class _LspClient:
     async def _request(self, method, params, timeout=30):
         self._next_id += 1
         rid = self._next_id
-        fut = asyncio.get_event_loop().create_future()
+        fut = asyncio.get_running_loop().create_future()
         self._pending[rid] = fut
         await self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         return await asyncio.wait_for(fut, timeout)
@@ -6617,7 +6592,7 @@ async def _check_lsp_updates() -> list:
     ecosystem (cargo crate versions, PyPI versions, and npm versions don't
     all follow the same rules anyway)."""
     results = []
-    async with httpx.AsyncClient(timeout=10) as client:
+    async with http_client(timeout=10) as client:
         for name, src in LSP_UPDATE_SOURCES.items():
             installed = await _installed_lsp_version(src["version_cmd"], src["version_re"])
             latest = None
@@ -6662,23 +6637,21 @@ async def lsp_staleness():
 @app.post("/api/permissions/approve")
 async def approve_permission(request: Request):
     data = await request.json()
-    conn = get_conn()
-    pid = data.get("permission_id")
-    _db_respond_permission(conn, pid, True)
+    with db.connection() as conn:
+        db.respond_permission(conn, data.get("permission_id"), True)
     return {"ok": True}
 
 @app.post("/api/permissions/deny")
 async def deny_permission(request: Request):
     data = await request.json()
-    conn = get_conn()
-    pid = data.get("permission_id")
-    _db_respond_permission(conn, pid, False)
+    with db.connection() as conn:
+        db.respond_permission(conn, data.get("permission_id"), False)
     return {"ok": True}
 
 @app.get("/api/permissions/pending")
 async def pending_permissions(session_id: str):
-    conn = get_conn()
-    return _db_get_pending_permissions(conn, session_id)
+    with db.connection() as conn:
+        return db.get_pending_permissions(conn, session_id)
 
 
 # ── BaseTool interface (OpenCode-compatible) ──────────────────────
@@ -6974,62 +6947,50 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
                 # silently clip it, which reads to the model as "I have no
                 # tools" (also confirmed live: a direct call that DID fit
                 # emitted the fence perfectly while loop calls clipped).
-                _pending_tool_call = None
+                native_call = None
                 # Per-read timeout, not a total: the first byte only arrives
                 # after Ollama's prefill, so this must cover slow prefill the
                 # same way the OpenAI-compatible branch does.
-                async with httpx.AsyncClient(timeout=600) as client:
+                async with http_client(timeout=600) as client:
                     async with client.stream(
                         "POST", f"{OLLAMA}/api/chat",
                         json={"model": model, "messages": messages, "stream": True,
                                "options": {"temperature": 0.2, "num_ctx": 16384}}
                     ) as r:
-                        async for chunk in r.aiter_bytes():
-                            for line in chunk.decode().split("\n"):
-                                if not line.strip():
-                                    continue
-                                try:
-                                    data = json.loads(line)
-                                    # Ollama streams message.content / message.thinking
-                                    # directly — there is no `delta` key (confirmed
-                                    # live against qwen3.8's /api/chat stream). The
-                                    # thinking model puts its reasoning text in
-                                    # `thinking` and the actual reply in `content`.
-                                    msg = data.get("message", {}) or {}
-                                    content = msg.get("content")
-                                    if content:
-                                        response_text += content
-                                        yield {"type": "token", "content": content}
-                                    # Ollama delivers tool calls as a complete list
-                                    # on `message.tool_calls` (no incremental
-                                    # arguments across chunks like OpenAI's format).
-                                    for tc in msg.get("tool_calls") or []:
-                                        tc_name = tc.get("name", "")
-                                        tc_args = tc.get("arguments", {})
-                                        if tc_name and not _pending_tool_call:
-                                            _pending_tool_call = {"name": tc_name, "id": tc_name,
-                                                                  "input": json.dumps(tc_args or {}) if tc_args else ""}
-                                            yield {"type": "tool_use_start", "name": tc_name, "id": tc_name}
-                                            if tc_args:
-                                                yield {"type": "tool_use_delta", "id": tc_name,
-                                                       "input": json.dumps(tc_args or {})}
-                                    if data.get("done") and isinstance(data.get("prompt_eval_count"), int):
-                                        usage = _normalize_provider_usage(
-                                            {"prompt_eval_count": data["prompt_eval_count"],
-                                             "eval_count": data.get("eval_count", 0)})
-                                    if data.get("done") and _pending_tool_call:
-                                        yield {"type": "tool_use_stop", "id": _pending_tool_call["id"],
-                                               "name": _pending_tool_call["name"],
-                                               "input": _pending_tool_call["input"]}
-                                        response_text += _native_tool_call_to_fence(_pending_tool_call)
-                                        _pending_tool_call = None
-                                except json.JSONDecodeError:
-                                    pass
-                        if _pending_tool_call:
-                            yield {"type": "tool_use_stop", "id": _pending_tool_call["id"],
-                                   "name": _pending_tool_call["name"],
-                                   "input": _pending_tool_call["input"]}
-                            response_text += _native_tool_call_to_fence(_pending_tool_call)
+                        await raise_for_stream(r)
+                        async for line in iter_lines(r):
+                            try:
+                                data = json.loads(line)
+                            except json.JSONDecodeError:
+                                continue
+                            if data.get("error"):
+                                raise RuntimeError(str(data["error"]))
+                            # Ollama streams message.content / message.thinking
+                            # directly — there is no `delta` key. A thinking
+                            # model puts its reasoning in `thinking` and the
+                            # actual reply in `content`.
+                            msg = data.get("message") or {}
+                            if msg.get("content"):
+                                response_text += msg["content"]
+                                yield {"type": "token", "content": msg["content"]}
+                            # Tool calls arrive whole, as {"function": {"name",
+                            # "arguments"}}. One tool runs per turn, so only
+                            # the first is used; the model asks again for the
+                            # rest once it has seen the result.
+                            for tc in msg.get("tool_calls") or []:
+                                fn = tc.get("function") or tc
+                                if fn.get("name") and not native_call:
+                                    args = json.dumps(fn.get("arguments") or {})
+                                    native_call = {"name": fn["name"], "id": tc.get("id") or fn["name"], "input": args}
+                                    yield {"type": "tool_use_start", "name": native_call["name"], "id": native_call["id"]}
+                                    yield {"type": "tool_use_delta", "id": native_call["id"], "input": args}
+                            if data.get("done") and isinstance(data.get("prompt_eval_count"), int):
+                                usage = _normalize_provider_usage(
+                                    {"prompt_eval_count": data["prompt_eval_count"],
+                                     "eval_count": data.get("eval_count", 0)})
+                if native_call:
+                    yield {"type": "tool_use_stop", **native_call}
+                    response_text += _native_tool_call_to_fence(native_call)
         except Exception as e:
             consecutive_errors += 1
             yield {"type": "error", "content": str(e), "conversation": conv}
@@ -7124,7 +7085,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
             # future that /api/sudo/{id} resolves. The stream just goes quiet
             # until then; that's expected, not a hang.
             request_id = uuid.uuid4().hex
-            fut = asyncio.get_event_loop().create_future()
+            fut = asyncio.get_running_loop().create_future()
             PENDING_SUDO[request_id] = fut
             yield {"type": "sudo_required", "request_id": request_id, "command": tool_args["command"], "os": HOST_ENV["system"]}
             try:
@@ -7156,6 +7117,10 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
         # the file is clean.
         if tool_name in ("edit_file", "write_file"):
             result += await _lsp_feedback_for_path(str(tool_args.get("path", "")))
+        if tool_name in ("edit_file", "write_file") and not result.startswith("Error"):
+            # The files changed, so running the same test or reading the same
+            # file again is progress now, not a loop.
+            executed_calls.clear()
         executed_calls[sig] = _clip_for_model(result)
         yield {"type": "tool_result", "name": tool_name, "result": _clip_for_model(result)}
 
@@ -7201,25 +7166,18 @@ async def _summarize(session_id: str, messages: list, model: str = "") -> str:
         for m in messages[-20:]
     )
     prompt = (
-        "Provide a detailed but concise summary of our conversation above. "
+        "Provide a detailed but concise summary of the conversation below. "
         "Focus on information that would be helpful for continuing the conversation, "
         "including what we did, what we're doing, which files we're working on, "
         "and what we're going to do next. Drop pleasantries, narration, full file "
-        "contents, and verbose tool output. Be dense — bullet points, no preamble."
+        "contents, and verbose tool output. Be dense — bullet points, no preamble.\n\n"
+        f"Conversation:\n{transcript}"
     )
     try:
-        response = await _call_cloud_model(model, [{"role": "user", "content": prompt}], "")
-        summary = response.strip() if response else ""
-    except Exception:
-        try:
-            response = await _llm_complete(model, [{"role": "user", "content": prompt}])
-            summary = response.strip() if response else ""
-        except Exception:
-            return ""
-    if summary:
-        if DB_CONN:
-            _db_update_session_summary(DB_CONN, session_id, f"summary_{session_id}")
-    return summary
+        return ((await _llm_complete(model, [{"role": "user", "content": prompt}])) or "").strip()
+    except Exception as e:
+        logger.warning("Could not summarize session %s: %s", session_id, e)
+        return ""
 
 
 @app.post("/api/agent")
@@ -7247,30 +7205,28 @@ async def agent_loop(req: AgentRequest):
         session_id = first_msg.get("session_id") if isinstance(first_msg, dict) else None
     if not session_id or not str(session_id).strip():
         session_id = str(uuid.uuid4())
-    conn = get_conn()
-    try:
-        _db_create_session(conn, session_id, (req.message if req.message else "Agent Session")[:50], req.model)
-    finally:
-        conn.close()
+    with db.connection() as conn:
+        count_before = db.start_agent_run(conn, session_id, (req.message or "Agent Session")[:50],
+                                          req.model, req.message)
 
     async def stream():
-        # Persist only the turns this run actually produced (conv[start_len:]).
-        # Messages already in conv were loaded from /api/conversations or saved
-        # by earlier runs, so re-saving them would just duplicate rows.
-        start_len = len(conv)
+        # Stored in the browser's own message format, so a chat reloaded from
+        # the database looks the same as it did live.
+        produced: list[dict] = []
         try:
             async for event in _agent_turns(req.model, conv, system=req.system, tier=req.tier):
+                kind = event["type"]
+                if kind in ("tool_call", "tool_result"):
+                    produced.append({"role": kind, **{k: v for k, v in event.items() if k != "type"}})
+                elif kind == "done":
+                    produced.append({"role": "assistant", "content": event["content"]})
                 yield json.dumps(event) + "\n"
         finally:
             try:
-                conn = get_conn()
-                for msg in conv[start_len:]:
-                    _db_save_message(conn, str(uuid.uuid4()), session_id, msg.get("role", "user"),
-                                     msg.get("content", ""), msg.get("tool_calls", []),
-                                     msg.get("finish_reason", ""))
-                conn.close()
-            except Exception:
-                pass
+                with db.connection() as conn:
+                    db.finish_agent_run(conn, session_id, produced, count_before)
+            except Exception as e:
+                logger.error("Could not save the chat history of %s: %s", session_id, e)
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
 
@@ -7283,11 +7239,10 @@ async def summarize_session(req: Request):
     model = data.get("model", "")
     if not session_id:
         raise HTTPException(400, "session_id required")
-    conn = get_conn()
-    session = _db_get_session(conn, session_id)
-    if not session:
-        raise HTTPException(404, "Session not found")
-    messages = _db_get_messages(conn, session_id)
+    with db.connection() as conn:
+        if not db.get_session(conn, session_id):
+            raise HTTPException(404, "Session not found")
+        messages = db.get_messages(conn, session_id)
     summary = await _summarize(session_id, messages, model)
     if summary:
         return {"summary": summary, "ok": True}
@@ -7723,60 +7678,44 @@ Write production-quality code, not demos."""
 
 # ── Conversations (SQLite-backed) ──────────────────────────────────────
 
+# Plain `def` handlers run in a worker thread, so a large history never
+# stalls replies that are streaming at the same time.
+
 @app.get("/api/conversations")
-async def get_conversations():
-    conn = get_conn()
-    return _db_sessions_list(conn)
+def get_conversations():
+    with db.connection() as conn:
+        return db.sessions_list(conn)
 
 @app.post("/api/conversations")
-async def save_conversations(request: Request):
-    data = await request.json()
-    conn = get_conn()
+def save_conversations(data: Any = Body(None)):
     if not isinstance(data, list):
         raise HTTPException(status_code=400, detail="Conversations payload must be a list")
-    for session in data:
-        sid = session.get("id")
-        if sid:
-            _db_create_session(conn, sid, session.get("title", ""), session.get("model", ""))
+    with db.connection() as conn:
+        db.save_conversations(conn, data)
     return {"ok": True}
 
 @app.post("/api/conversations/{session_id}/messages")
-async def save_messages(session_id: str, request: Request):
-    data = await request.json()
-    conn = get_conn()
-    if isinstance(data, dict):
-        data = [data]
-    for msg in data:
-        role = msg.get("role", "user")
-        content = msg.get("content", "")
-        if role == "tool_call":
-            content = json.dumps({"name": msg.get("name", ""), "arguments": msg.get("arguments", {})})
-        elif role == "tool_result":
-            content = json.dumps({"name": msg.get("name", ""), "result": msg.get("result", "")})
-        _db_save_message(conn, msg.get("id"), session_id, role, content,
-                         msg.get("tool_calls", []),
-                         msg.get("finish_reason", ""), msg.get("created_at"))
+def save_messages(session_id: str, data: Any = Body(None)):
+    messages = [m for m in (data if isinstance(data, list) else [data]) if isinstance(m, dict)]
+    with db.connection() as conn:
+        db.append_messages(conn, session_id, messages)
     return {"ok": True}
 
 @app.delete("/api/conversations/{session_id}")
-async def delete_conversation(session_id: str):
-    conn = get_conn()
-    try:
-        _db_delete_session(conn, session_id)
-    finally:
-        conn.close()
+def delete_conversation(session_id: str):
+    with db.connection() as conn:
+        db.delete_session(conn, session_id)
     return {"ok": True}
 
 @app.get("/api/conversations/{session_id}/messages")
-async def get_messages(session_id: str):
-    conn = get_conn()
-    return _db_get_messages(conn, session_id)
+def get_messages(session_id: str):
+    with db.connection() as conn:
+        return db.get_messages(conn, session_id)
 
 @app.post("/api/conversations/{session_id}/summary")
-async def set_summary(session_id: str, request: Request):
-    data = await request.json()
-    conn = get_conn()
-    _db_update_session_summary(conn, session_id, data.get("summary_message_id", ""))
+def set_summary(session_id: str, data: dict = Body(...)):
+    with db.connection() as conn:
+        db.update_session_summary(conn, session_id, data.get("summary_message_id", ""))
     return {"ok": True}
 
 
@@ -8511,7 +8450,7 @@ async def google_oauth_callback(request: Request, code: str = "", state: str = "
     del _OAUTH_STATE[state]
 
     data = _load_google_oauth()
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with http_client(timeout=15) as client:
         r = await client.post("https://oauth2.googleapis.com/token", data={
             "client_id": data["client_id"],
             "client_secret": data["client_secret"],
@@ -8605,7 +8544,7 @@ async def _google_access_token(google_account_id: str) -> str:
     acc = next((a for a in data.get("accounts", []) if a["id"] == google_account_id), None)
     if not acc:
         raise RuntimeError("Google account not found — it may have been disconnected.")
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with http_client(timeout=15) as client:
         r = await client.post("https://oauth2.googleapis.com/token", data={
             "client_id": data["client_id"], "client_secret": data["client_secret"],
             "refresh_token": acc["refresh_token"], "grant_type": "refresh_token",
@@ -8678,7 +8617,7 @@ async def _autoconfig_lookup(domain: str) -> dict | None:
         f"https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml",
         f"https://autoconfig.thunderbird.net/v1.1/{domain}",
     ]
-    async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
+    async with http_client(timeout=5, follow_redirects=True) as client:
         for url in urls:
             try:
                 r = await client.get(url, params={"emailaddress": f"user@{domain}"})
@@ -9467,7 +9406,7 @@ async def _push_to_google_calendar(account: dict, event: dict, access_token: str
     if event.get("notes"):
         body["description"] = event["notes"]
 
-    async with httpx.AsyncClient(timeout=15) as client:
+    async with http_client(timeout=15) as client:
         r = await client.post(
             f"https://www.googleapis.com/calendar/v3/calendars/{account.get('calendar_id', 'primary')}/events",
             headers={"Authorization": f"Bearer {access_token}"}, json=body,
@@ -9938,7 +9877,7 @@ async def _model_context_window(model: str) -> int:
         # budget whether or not the underlying model advertises more.
         if _AIRLLM_CTX_WINDOW_CACHE["window"] is None:
             try:
-                async with httpx.AsyncClient(timeout=5) as client:
+                async with http_client(timeout=5) as client:
                     r = await client.get(f"{AIRLLM}/health")
                     _AIRLLM_CTX_WINDOW_CACHE["window"] = min(int(r.json().get("max_seq_len") or 8192), 16384)
             except Exception:
@@ -9947,7 +9886,7 @@ async def _model_context_window(model: str) -> int:
     if model in _MODEL_CTX_CACHE:
         return _MODEL_CTX_CACHE[model]
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with http_client(timeout=10) as client:
             r = await client.post(f"{OLLAMA}/api/show", json={"name": model})
             ctx = (r.json().get("details") or {}).get("context_length") or 16384
     except Exception:
