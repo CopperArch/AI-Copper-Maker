@@ -197,12 +197,13 @@ No server, no network requirement — everything works offline after install.
         version_guidance += f"""
 It is an ORIGINAL GAME in the same genre as {req.app_name}, for people who enjoy that kind of game:
 - Give it its own title, setting, characters, story, levels, look and music. Nothing in
-  it may be named after, drawn like or laid out like {req.app_name}. The project's name
-  above only says which genre is meant: use your own title everywhere in the game.
+  it may be named after, drawn like or laid out like {req.app_name}, or use a title, place
+  or character from any game of that series. The name above only says which genre is
+  meant: use your own title everywhere, also in package.json and README.md.
 - Take from the genre what makes it fun: the kind of rules, controls, pace and
   difficulty curve players expect. Put speeds, timings and scores in config.js.
 - Choose a scope that you can finish completely, and make that part polished.
-- index.html loads the game with plain <script> tags, so it also runs by opening
+- index.html holds no game code of its own. It loads the game with plain <script> tags, so it also runs by opening
   index.html in a browser. No modules, no build step, no game engine to download.
 - Draw on a <canvas>, scaled to the window without blurring. Use a
   fixed time step, so that the speed is the same on every screen.
@@ -225,7 +226,7 @@ ABOUT THE GENRE (how {req.app_name} is played; learn from it, do not copy its co
 - Any required API service files
 - README.md with setup instructions"""
 
-    prompt = f"""Generate a complete, ready-to-run {req.platform} project for: {req.app_name}
+    prompt = f"""Generate a complete, ready-to-run {req.platform} project for: {f"an original game, in the genre of {req.app_name}" if req.platform == "game" else req.app_name}
 
 Required features:
 {features_str}

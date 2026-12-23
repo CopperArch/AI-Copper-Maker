@@ -419,7 +419,7 @@ async function downloadGame(button) {
 // Has the server check the files, and the model fix what is broken. A game is
 // also played for a few seconds. Returns the files as they are at the end, and
 // hands them to keep() whenever they got better, so stopping loses nothing.
-let checkingProject = null;
+let checkingProject = null, writingProject = null;
 
 async function checkProject(model, name, platform, content, keep) {
   checkingProject = new AbortController();
@@ -453,12 +453,13 @@ async function checkProject(model, name, platform, content, keep) {
     if (platform === 'game' && result.files['index.html']) {
       say('Playing the game for a few seconds...');
       errors = await tryPage(result.files);
-      for (let round = 0; errors.length && round < 2; round++) {
+      for (let inVain = 0; errors.length && inVain < 3;) {
         const before = { content, result, errors };
         result = await repair(errors);
         say('Playing it again...');
         errors = await tryPage(result.files);
         if (errors.length > before.errors.length) { ({ content, result, errors } = before); keep(content); break; }
+        inVain = errors.length < before.errors.length ? 0 : inVain + 1;
         result.fixed.forEach(file => fixed.add(file));
         result.problems = result.problems.filter(p => !before.errors.includes(p));
       }
@@ -477,7 +478,7 @@ async function checkProject(model, name, platform, content, keep) {
 
 async function generateProject() {
   if (readingGame) { readingGame.abort(); return; }
-  if (checkingProject) { checkingProject.abort(); return; }
+  if (writingProject || checkingProject) { (writingProject || checkingProject).abort(); return; }
   const model = document.getElementById('model-select').value;
   if (!model) { alert('Select a model first'); return; }
   if (!modelReady(model)) return;
@@ -513,13 +514,18 @@ async function generateProject() {
   document.getElementById('save-project-status').textContent = '';
 
   const btn = document.getElementById('gen-btn');
-  btn.disabled = true; btn.textContent = 'Generating...';
+  btn.textContent = 'Generating... (press to stop)';
+  writingProject = new AbortController();
 
   let text = '';
+  const keep = content => {
+    lastGeneratedContent = content;
+    for (const id of ['save-project-btn', 'run-project-btn', 'build-apk-btn']) document.getElementById(id).disabled = false;
+  };
 
   try {
     const res = await fetch(`${API}/api/generate`, {
-      method: 'POST',
+      method: 'POST', signal: writingProject.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         model,
@@ -535,7 +541,9 @@ async function generateProject() {
     let renderPendingG = false;
     function flushRenderG() {
       renderPendingG = false;
+      if (!writingProject) return;
       output.innerHTML = '<pre><code>' + escHtml(text) + '</code></pre>';
+      btn.textContent = `Writing... ${Math.round(text.length / 1000)}k (press to stop)`;
     }
     for await (const data of readNdjson(res)) {
       if (data.error) throw new Error(data.error);
@@ -547,19 +555,24 @@ async function generateProject() {
         addToWeeklyTokenUsage(data.prompt_eval_count + (data.eval_count || 0));
       }
     }
+    writingProject = null;
     btn.textContent = 'Checking... (press to stop)';
-    btn.disabled = false;
-    const keep = content => { lastGeneratedContent = content; };
     keep(text);
-    for (const id of ['save-project-btn', 'run-project-btn', 'build-apk-btn']) document.getElementById(id).disabled = false;
     text = await checkProject(model, name, platform, text, keep);
     keep(text);
     output.innerHTML = renderMarkdown(text);
     output.querySelectorAll('pre code').forEach(el => hljs.highlightElement(el));
   } catch (err) {
-    output.innerHTML = `<p style="color:var(--danger)">Error: ${escHtml(err.message)}</p>`;
+    if (text.trim()) {
+      keep(text);
+      const status = document.getElementById('save-project-status');
+      status.textContent = `${err.name === 'AbortError' ? 'Stopped' : `Broke off (${err.message})`}. What was written so far is kept, but it is not complete.`;
+      status.style.color = 'var(--muted)';
+    } else if (err.name === 'AbortError') output.innerHTML = '<p style="color:var(--muted)">Stopped.</p>';
+    else output.innerHTML = `<p style="color:var(--danger)">Error: ${escHtml(err.message)}</p>`;
   }
 
+  writingProject = null;
   btn.disabled = false; btn.textContent = 'Generate Code';
 }
 

@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import textwrap
 from pathlib import Path
 
 from fastapi import APIRouter
@@ -20,8 +21,7 @@ import rea
 
 router = APIRouter()
 
-ROUNDS = 3
-MOST_REPAIRS = 10  # files rewritten in one go
+PATIENCE = 3  # rounds of repairs in a row that may solve nothing before giving up
 MOST_CODE = 36_000  # characters of code sent along with one repair request
 
 _NODE_MODULES = set("assert async_hooks buffer child_process cluster console constants crypto dgram dns domain events fs http http2 https "
@@ -140,6 +140,63 @@ def _missing_in_game(files: dict[str, str]) -> list[str]:
     return [what for what, sign in _GAME_NEEDS.items() if not re.search(sign, code, re.I)]
 
 
+def _clashes(files: dict[str, str]) -> list[tuple[str, str]]:
+    """Names that two scripts of the page both declare, which stops the second one from running."""
+    scripts = []
+    for tag, code in re.findall(r"<script\b([^>]*)>(.*?)</script>", files.get("index.html", ""), re.I | re.S):
+        link = re.search(r"""\bsrc\s*=\s*['"]([^'"]+)""", tag)
+        if "module" not in tag:
+            name = posixpath.normpath(link[1]) if link else "index.html"
+            scripts.append((name, files.get(name, "") if link else textwrap.dedent(code)))
+    seen, clashes = {}, {}
+    for name, code in scripts:
+        for kind, what in re.findall(r"^(const|let|class|var|(?:async )?function)\s+([\w$]+)", code, re.M):
+            other, before = seen.setdefault(what, (name, kind))
+            if other != name and {kind, before} & {"const", "let", "class"}:
+                clashes.setdefault((name, other), []).append(what)
+    return [("index.html", f"has code of its own that declares {', '.join(names)}, just like {({*pair} - {'index.html'}).pop()}: leave that code out of index.html")
+            if "index.html" in pair else (pair[0], f"declares {', '.join(names)} again, which {pair[1]} already does on the same page: use those instead")
+            for pair, names in clashes.items()]
+
+
+def _pattern(phrase: str) -> re.Pattern:
+    """Finds a name however it is written: "Pac Man", pac-man, PacMan. A single
+    word can be an ordinary one, so there only the capitalised form counts."""
+    words = re.findall(r"[^\W\d_]+|\d+", phrase)
+    if len(words) < 2:
+        return re.compile(re.escape(phrase.strip().capitalize()))
+    return re.compile(r"[\s_-]*".join(map(re.escape, words)), re.I)
+
+
+def _title(files: dict[str, str]) -> str:
+    found = re.search(r"<title>\s*(.*?)\s*</title>", files.get("index.html", ""), re.I | re.S)
+    return found[1] if found else ""
+
+
+def _borrowed(title: str, app_name: str, rules: str) -> list[str]:
+    """The names in a title that belong to the game it was made after."""
+    words = re.findall(r"[\w'’]+", title)
+    pairs = [f"{a} {b}" for a, b in zip(words, words[1:]) if a[0].isupper() and b[0].isupper() and re.search(rf"\b{re.escape(a)} {re.escape(b)}\b", rules)]
+    return ([title] if pairs or _pattern(app_name).search(title) else []) + pairs
+
+
+def rename_game(files: dict[str, str], names: list[str], title: str) -> None:
+    words = re.findall(r"\w+", title)
+
+    def new(found: re.Match) -> str:
+        old = found[0]
+        if re.search(r"\s", old):
+            return title.upper() if old.isupper() else title
+        for mark in "-_":
+            if mark in old:
+                return mark.join(words).lower()
+        joined = "".join(w[0].upper() + w[1:] for w in words)
+        return joined if old[0].isupper() else joined[0].lower() + joined[1:]
+    for old in sorted(names, key=len, reverse=True):
+        for name in files:
+            files[name] = _pattern(old).sub(new, files[name])
+
+
 def _game_problems(files: dict[str, str]) -> list[tuple[str, str]]:
     scripts = _page_scripts(files)
     if not scripts:
@@ -147,6 +204,7 @@ def _game_problems(files: dict[str, str]) -> list[tuple[str, str]]:
     problems = [(name, "is loaded in a plain <script> tag, where require and import do not work") for name in scripts
                 if re.search(r"^\s*import\b(?!\s*\()|\brequire\s*\(", files[name], re.M)]
     missing = _missing_in_game(files)
+    problems += _clashes(files)
     return problems + ([(_main_script(files), "the game still has to get " + ", ".join(missing))] if missing else [])
 
 
@@ -266,24 +324,51 @@ def _better(files: dict[str, str], name: str, text: str | None) -> bool:
     if not text or not text.strip() or text == files.get(name):
         return False
     old = files.get(name, "")
-    whole = len(text) > len(old) / 2 or len(old) < 1000 or len(_missing_in_game({**files, name: text})) < len(_missing_in_game(files))
+    whole = len(text) > len(old) / 2 or len(old) < 1000 or len(_clashes({**files, name: text})) < len(_clashes(files)) \
+        or len(_missing_in_game({**files, name: text})) < len(_missing_in_game(files))
     return whole and len(_syntax({name: text})) <= (len(_syntax({name: old})) if old else 0)
 
 
 @router.post("/api/project/repair")
 async def repair_project(req: RepairRequest):
-    """Checks the files in a generated project and lets the model fix them, a few times at most.
+    """Checks the files in a generated project and lets the model fix them, for as long as that helps.
     Ends with a `checked` event: the files, and the problems that are left."""
     async def stream():
         files, unfinished = read_files(req.content)
         fixed = set(tidy(files))
-        errors, asked, failure = list(req.errors), 0, []
+        errors, failure = list(req.errors), []
         rules = f"\nAbout the genre:\n{req.game_rules}\n" if req.game_rules else ""
 
+        if req.platform == "game" and files:
+            names = _borrowed(_title(files), req.app_name, req.game_rules)
+            # "GTA 6" can only mean the game; "snake" is also just a snake
+            if len(re.findall(r"[^\W\d_]+|\d+", req.app_name)) > 1 and any(_pattern(req.app_name).search(text) for text in files.values()):
+                names.append(req.app_name)
+            title = ""
+            for _ in range(3 if names else 0):
+                yield {"type": "file", "name": "the title"}
+                answer = ""
+                async for event in _ask(req.model, f"Invent a title of two words for an original game in the genre of {req.app_name}. It must not be or contain "
+                                        f"a title, place or character of an existing game, so not {' or '.join(names)}. Answer with the title only."):
+                    answer += event.get("text", "") if event["type"] == "text" else ""
+                    if event["type"] == "usage":
+                        yield event
+                title = re.sub(r"[^\w ]", "", (answer.strip().splitlines() or [""])[-1]).strip()
+                if re.fullmatch(r"[^\W\d]\w*( \w+){1,3}", title) and not _borrowed(title, req.app_name, req.game_rules):
+                    before = dict(files)
+                    rename_game(files, names, title)
+                    fixed |= {name for name in files if files[name] != before[name]}
+                    yield {"type": "saved", "content": write_files(files)}
+                    break
+
         async def check():
-            return await asyncio.to_thread(find_problems, files, unfinished, req.platform) if files else []
+            found = await asyncio.to_thread(find_problems, files, unfinished, req.platform) if files else []
+            if req.platform == "game" and (names := _borrowed(_title(files), req.app_name, req.game_rules)):
+                found.append(("index.html", f"is still called {names[0]}, a name from another game: give it a title of its own"))
+            return found
         problems = await check()
-        for _ in range(ROUNDS):
+        fewest, in_vain = len(problems) + len(errors), 0
+        while in_vain < PATIENCE:
             work: dict[str, list[str]] = {}
             for name, what in problems:
                 work.setdefault(_target(files, name, what), []).append(f"{name} {what}")
@@ -295,9 +380,8 @@ async def repair_project(req: RepairRequest):
             yield {"type": "problems", "problems": [f"{name}: {what}" for name, what in problems] + errors}
             changed = False
             for target, reasons in work.items():
-                if asked == MOST_REPAIRS or failure:
+                if failure:
                     break
-                asked += 1
                 answer = ""
                 yield {"type": "file", "name": target}
                 async for event in _ask(req.model, _repair_prompt(req.app_name, files, target, reasons, rules)):
@@ -313,10 +397,14 @@ async def repair_project(req: RepairRequest):
                     fixed |= {target, *tidy(files)}
                     changed = True
                     yield {"type": "saved", "content": write_files(files)}
-            if not changed or failure:
+            if failure:
                 break
-            errors = []  # only trying the page again can tell
+            if changed:
+                errors = []  # only trying the page again can tell
             problems = await check()
+            left = len(problems) + len(errors)
+            in_vain = 0 if left < fewest else in_vain + 1
+            fewest = min(fewest, left)
         if not files:
             problems = [("The answer", "no files in it")]
         yield {"type": "checked", "content": write_files(files) if fixed else req.content, "files": files,
