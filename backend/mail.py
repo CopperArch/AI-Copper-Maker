@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 from email import message_from_bytes
 from email.header import decode_header
 from email.message import EmailMessage as StdEmailMessage
-from email.utils import parseaddr
+from email.utils import getaddresses, parseaddr
 from pathlib import Path
 
 import httpx
@@ -26,6 +26,7 @@ from pydantic import BaseModel
 
 import cloud
 import core
+import mailspring
 from http_util import http_client
 
 router = APIRouter()
@@ -367,11 +368,22 @@ async def microsoft_callback(request: Request, code: str = "", state: str = "", 
     _save_microsoft(data)
     accounts = [a for a in core._load_json_list(core.EMAIL_ACCOUNTS_FILE)
                 if not (a.get("email") == address and a.get("provider") == "outlook")]
-    accounts.append({
+    account = {
         "id": uuid.uuid4().hex[:12], "label": f"{address} (Microsoft Sign-In)", "email": address, "username": address,
         **{k: v for k, v in EMAIL_PROVIDERS["outlook"].items() if k.startswith(("imap", "smtp"))},
-        "provider": "outlook", "auth": "oauth", "app_password": ""})
-    core._save_json_list(core.EMAIL_ACCOUNTS_FILE, accounts)
+        "provider": "outlook", "auth": "oauth", "app_password": ""}
+    if _known_provider(address.rsplit("@", 1)[-1].lower()) == "outlook":  # a personal mailbox, not one of a company
+        account["smtp_host"] = "smtp-mail.outlook.com"
+    core._save_json_list(core.EMAIL_ACCOUNTS_FILE, accounts + [account])
+
+    def try_mailbox():
+        with _open_imap(account["imap_host"], account["imap_port"]) as imap:
+            _imap_login(imap, account, tokens["access_token"])
+    try:
+        await asyncio.to_thread(try_mailbox)
+    except Exception as e:
+        return _sign_in_page(f"You are signed in as {address}, but the mailbox does not open yet ({e}). In Outlook on the web, open Settings, Mail, "
+                             "Forwarding and IMAP, switch on \"Let devices and apps use IMAP\" and press Save. Then press Refresh in the app.")
     return _sign_in_page(f"Signed in as {address}.", done=True)
 
 
@@ -541,7 +553,16 @@ async def email_providers():
 
 @router.get("/api/email/accounts")
 async def list_email_accounts():
-    return {"accounts": [core._redact_account(a) for a in core._load_json_list(core.EMAIL_ACCOUNTS_FILE)]}
+    own = [core._redact_account(a) for a in core._load_json_list(core.EMAIL_ACCOUNTS_FILE)]
+    return {"accounts": await mailspring.accounts() + own}
+
+
+async def _with_mailspring(work):
+    try:
+        return await work
+    except Exception as e:
+        raise HTTPException(502, str(e) or type(e).__name__)
+
 
 def _tls(host: str) -> ssl.SSLContext:
     """imaplib and smtplib accept any certificate unless they are given a context,
@@ -768,6 +789,13 @@ def _imap_fetch(account: dict, folder: str, limit: int, access_token: str = "") 
 
 @router.get("/api/email/{account_id}/messages")
 async def get_email_messages(account_id: str, folder: str = "INBOX", limit: int = 25):
+    if mailspring.is_ours(account_id):
+        messages = await _with_mailspring(mailspring.messages(account_id, folder, limit))
+        for m in messages:
+            body = m.pop("html")
+            m["body"] = (_html_to_text(body) if re.search(r"<\w+[^>]*>", body) else html.unescape(body)).strip()[:20000]
+        _harvest_contacts(messages)
+        return {"messages": messages}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -846,6 +874,8 @@ def _imap_list_folders(account: dict, access_token: str = "") -> list:
 
 @router.get("/api/email/{account_id}/folders")
 async def get_email_folders(account_id: str):
+    if mailspring.is_ours(account_id):
+        return {"folders": await _with_mailspring(mailspring.folders(account_id))}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -863,6 +893,9 @@ def _imap_delete(account: dict, folder: str, uid: str, access_token: str = ""):
 
 @router.delete("/api/email/{account_id}/messages/{uid}")
 async def delete_email_message(account_id: str, uid: str, folder: str = "INBOX"):
+    if mailspring.is_ours(account_id):
+        await _with_mailspring(mailspring.change("trash_threads", uid))
+        return {"ok": True}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -880,6 +913,9 @@ def _imap_mark_read(account: dict, folder: str, uid: str, access_token: str = ""
 
 @router.post("/api/email/{account_id}/messages/{uid}/read")
 async def mark_email_read(account_id: str, uid: str, folder: str = "INBOX"):
+    if mailspring.is_ours(account_id):
+        await _with_mailspring(mailspring.change("set_unread", uid, unread=False))
+        return {"ok": True}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -923,6 +959,9 @@ def _imap_archive(account: dict, folder: str, uid: str, access_token: str = "") 
 
 @router.post("/api/email/{account_id}/messages/{uid}/archive")
 async def archive_email_message(account_id: str, uid: str, folder: str = "INBOX"):
+    if mailspring.is_ours(account_id):
+        await _with_mailspring(mailspring.change("archive_threads", uid))
+        return {"ok": True, "archived_to": "Archive"}
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -949,6 +988,8 @@ def _imap_empty_folder(account: dict, folder: str, access_token: str = "") -> in
 
 @router.post("/api/email/{account_id}/folders/empty")
 async def empty_email_folder(account_id: str, folder: str):
+    if mailspring.is_ours(account_id):
+        raise HTTPException(400, "Please empty this folder in Mailspring itself.")
     account = _get_email_account(account_id)
     try:
         access_token = await _access_token(account)
@@ -1065,6 +1106,10 @@ async def send_email(req: SendEmailRequest):
     # Explicit user-triggered send only — nothing in this app calls this
     # endpoint automatically. Reply drafting (above) never reaches this path
     # on its own; the frontend requires the user to pick a draft and click Send.
+    if mailspring.is_ours(req.account_id):
+        body = "<br>".join(html.escape(req.body).splitlines())
+        await _with_mailspring(mailspring.send(req.account_id, [a for a in getaddresses([req.to]) if a[1]], req.subject, body))
+        return {"ok": True}
     account = _get_email_account(req.account_id)
     access_token = await _access_token(account)
 

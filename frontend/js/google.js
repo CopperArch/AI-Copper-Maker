@@ -53,7 +53,7 @@ async function startGoogleSignIn() {
     const { configured } = await r.json();
     if (!configured) {
       switchTab('email');
-      document.getElementById('email-setup').style.display = 'flex';
+      openEmailSetup();
       toggleGoogleOAuthSetup(true);
       document.getElementById('google-oauth-setup').scrollIntoView({ block: 'nearest' });
       return;
@@ -175,7 +175,7 @@ async function loadEmailAccounts() {
           <button class="btn btn-secondary btn-sm" style="padding:0 6px;line-height:1.4" title="Move down" ${i === emailAccounts.length - 1 ? 'disabled' : ''} onclick="moveEmailAccount('${a.id}', 1)">▼</button>
         </span>
         <span style="flex:1">${i === 0 ? '<strong title="Loads first">★</strong> ' : ''}${escHtml(a.label)} — ${escHtml(a.email)}</span>
-        <button class="btn btn-secondary btn-sm" onclick="deleteEmailAccount('${a.id}')">Remove</button>
+        ${a.provider === 'mailspring' ? '<span style="color:var(--muted)">in Mailspring</span>' : `<button class="btn btn-secondary btn-sm" onclick="deleteEmailAccount('${a.id}')">Remove</button>`}
       </div>
     `).join('') || '<div style="font-size:12px;color:var(--muted)">No accounts yet.</div>';
 
@@ -505,6 +505,7 @@ async function startMicrosoftSignIn() {
   const { configured } = await (await fetch(`${API}/api/oauth/microsoft/config`)).json();
   if (!configured) {
     popup?.close();
+    openEmailSetup();
     toggleMicrosoftSetup(true);
     document.getElementById('microsoft-setup-status').textContent = 'This is needed once, before the first sign-in.';
     return;
@@ -519,4 +520,42 @@ async function startMicrosoftSignIn() {
     clearInterval(timer);
     loadEmailAccounts();
   }, 500);
+}
+
+function openEmailSetup() {
+  const box = document.getElementById('email-setup');
+  box.style.display = 'flex';
+  box.querySelector('details').open = true;
+}
+
+// ── Mailspring ───────────────────────────────────────────────────────────────
+
+let waitingForMailspring = false;
+
+// Installs it if need be, opens it, and waits until somebody signed in there
+async function setUpMailspring() {
+  const say = (text, colour = 'var(--muted)') => document.querySelectorAll('.mailspring-status').forEach(e => { e.textContent = text; e.style.color = colour; });
+  if (waitingForMailspring) return;
+  waitingForMailspring = true;
+  try {
+    say('Starting...');
+    for await (const event of readNdjson(await fetch(`${API}/api/mailspring/setup`, { method: 'POST' }))) {
+      if (event.error) throw new Error(event.error);
+      say(event.status);
+    }
+    for (let i = 0; i < 200; i++) {
+      await new Promise(r => setTimeout(r, 3000));
+      const { accounts } = await (await fetch(`${API}/api/mailspring`)).json();
+      if (!accounts.length) continue;
+      say(`✓ Signed in: ${accounts.map(a => a.email).join(', ')}`, 'var(--accent)');
+      await loadEmailAccounts();
+      await onEmailAccountChange();
+      return;
+    }
+    say('Nobody has signed in yet. Press "Set up mail" again when you are ready.');
+  } catch (err) {
+    say(err.message, 'var(--danger)');
+  } finally {
+    waitingForMailspring = false;
+  }
 }

@@ -39,6 +39,7 @@ import game_files
 import games
 import lsp
 import mail
+import mailspring
 import main
 import model_library
 import ollama_model
@@ -756,6 +757,7 @@ class MicrosoftSignInTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(mail, "MICROSOFT_OAUTH_FILE", Path(tmp) / "m.json"), \
                 patch.object(core, "EMAIL_ACCOUNTS_FILE", Path(tmp) / "e.json"), \
+                patch.object(mail, "_open_imap") as opened, \
                 patch.object(mail, "http_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(microsoft))):
             client = TestClient(main.app, base_url="http://127.0.0.1:8081", follow_redirects=False)
             self.assertIn("not set up", client.get("/api/oauth/microsoft/login").text)
@@ -777,10 +779,16 @@ class MicrosoftSignInTests(unittest.TestCase):
             self.assertNotIn("rt2", accounts.text + client.get("/api/oauth/microsoft/config").text)
 
             account = core._load_json_list(core.EMAIL_ACCOUNTS_FILE)[0]
-            self.assertEqual(account["imap_host"], "outlook.office365.com")
+            self.assertEqual((account["imap_host"], account["smtp_host"]), ("outlook.office365.com", "smtp-mail.outlook.com"))
             for used in ("rt2", "rt3"):
                 self.assertEqual(asyncio.run(mail._access_token(account)), "at")
                 self.assertEqual(asked[-1]["refresh_token"], used)
+
+            opened.side_effect = imaplib.IMAP4.error("AUTHENTICATE failed.")
+            state = parse_qs(urlsplit(client.get("/api/oauth/microsoft/login").headers["location"]).query)["state"][0]
+            page = client.get("/api/oauth/microsoft/callback", params={"code": "c", "state": state}).text
+            self.assertIn("use IMAP", page)
+            self.assertNotIn("window.close()", page)
 
     def test_a_refusal_is_shown_as_text(self):
         with patch.object(mail, "MICROSOFT_CLIENT_ID", self.ID), patch.object(mail, "MICROSOFT_OAUTH_FILE", Path("no such file")):
@@ -793,6 +801,96 @@ class MicrosoftSignInTests(unittest.TestCase):
         for domain, provider in {"hotmail.co.uk": "outlook", "live.nl": "outlook", "outlook.com": "outlook", "yahoo.fr": "yahoo",
                                  "yahoo.com.au": "yahoo", "gmail.com": "gmail", "live.example.com": None, "example.org": None}.items():
             self.assertEqual(mail._known_provider(domain), provider, domain)
+
+
+# These tests must never reach the mail of whoever runs them
+mailspring._config_file = lambda: Path("no such folder") / "config.json"
+
+
+class MailspringTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.file = Path(tmp.name) / "Mailspring" / "config.json"
+        for patcher in (patch.object(mailspring, "_config_file", lambda: self.file), patch.dict(mailspring._session, clear=True),
+                        patch.object(core, "EMAIL_ACCOUNTS_FILE", Path(tmp.name) / "e.json"), patch.object(mail, "_harvest_contacts")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.client = TestClient(main.app, base_url="http://127.0.0.1:8081")
+        self.asked, self.sessions = [], 0
+
+    def answer(self, request):
+        body = json.loads(request.content)
+        if request.headers["authorization"] != "Bearer secret":
+            return httpx.Response(401)
+        if body["method"] == "initialize":
+            self.sessions += 1
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 0, "result": {}}, headers={"mcp-session-id": f"s{self.sessions}"})
+        if request.headers["mcp-session-id"] != f"s{self.sessions}":
+            return httpx.Response(400)
+        if "id" not in body:
+            return httpx.Response(202)
+        name, args = body["params"]["name"], body["params"]["arguments"]
+        self.asked.append((name, args))
+        data = {"list_accounts": [{"id": "1a", "email": "ann@example.com"}],
+                "list_folders": [{"id": "f2", "name": "Bills", "role": None}, {"id": "f1", "name": "Posteingang", "role": "inbox"}],
+                "list_threads": [{"id": "t1", "subject": "Hi", "snippet": "See", "unread": True}],
+                "get_thread": {"messages": [{"body": "old"}, {"from": [{"name": "Bob", "email": "bob@example.com"}], "date": "2026-12-01T10:00:00Z",
+                                                              "body": "<p>See <b>you</b></p><script>x</script>"}, {"body": "mine", "draft": True}]},
+                "create_draft": {"headerMessageId": "h1"}}.get(name, {"ok": True})
+        failed = name == "archive_threads"
+        text = json.dumps({"error": "Access denied"} if failed else data)
+        message = {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}], "isError": failed}}
+        return httpx.Response(200, text=f"event: message\ndata: {json.dumps(message)}\n\n", headers={"content-type": "text/event-stream"})
+
+    def connect(self):
+        self.file.parent.mkdir()
+        self.file.write_text(json.dumps({"*": {"core": {"mcp": {"enabled": True, "token": "secret"}}}}))
+        patcher = patch.object(mailspring, "http_client", lambda **_: httpx.AsyncClient(transport=httpx.MockTransport(self.answer)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_mail_is_read_and_sent_through_it(self):
+        self.connect()
+        account = self.client.get("/api/email/accounts").json()["accounts"][0]
+        self.assertEqual((account["id"], account["email"]), ("ms-1a", "ann@example.com"))
+        self.assertEqual(self.client.get("/api/email/ms-1a/folders").json()["folders"], [{"name": "INBOX", "unread": 1}, {"name": "Bills", "unread": 0}])
+        got = self.client.get("/api/email/ms-1a/messages?folder=INBOX").json()["messages"][0]
+        self.assertEqual((got["uid"], got["from"], got["body"], got["unread"]), ("t1", "Bob <bob@example.com>", "See you", True))
+        self.sessions += 1  # Mailspring was restarted
+        self.assertEqual(self.client.delete("/api/email/ms-1a/messages/t1").status_code, 200)
+        self.assertEqual(self.asked[-1], ("trash_threads", {"threadIds": ["t1"]}))
+        refused = self.client.post("/api/email/ms-1a/messages/t1/archive")
+        self.assertEqual((refused.status_code, refused.json()["detail"]), (502, "Access denied"))
+        self.client.post("/api/email/send", json={"account_id": "ms-1a", "to": "Bob <bob@example.com>", "subject": "Re", "body": "a < b\nc"})
+        self.assertEqual(self.asked[-2][1], {"accountId": "1a", "subject": "Re", "body": "a &lt; b<br>c", "to": [{"name": "Bob", "email": "bob@example.com"}]})
+        self.assertEqual(self.asked[-1], ("send_draft", {"headerMessageId": "h1"}))
+
+    def test_without_it_the_other_accounts_still_work(self):
+        self.assertEqual(self.client.get("/api/email/accounts").json(), {"accounts": []})
+        self.assertIn("Set up mail", self.client.get("/api/email/ms-1a/folders").json()["detail"])
+
+    def test_setting_up_keeps_what_is_there(self):
+        self.file.parent.mkdir()
+        self.file.write_text(json.dumps({"*": {"accounts": [{"id": "1a"}], "core": {"themes": ["mine"]}}}))
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("x-1/settings.json", json.dumps({"core": {"theme": "ui-automatic"}}))
+            z.writestr("x-1/packages/a/lib/main.js", "1")
+            z.writestr("x-1/packages/../../../evil.js", "1")
+        addons = httpx.MockTransport(lambda _: httpx.Response(200, content=archive.getvalue()))
+        with patch.object(mailspring, "_program", lambda: ["mailspring"]), patch.object(mailspring, "_is_running", return_value=True) as running, \
+                patch.object(mailspring, "start") as start, patch.object(mailspring, "http_client", lambda **_: httpx.AsyncClient(transport=addons)):
+            self.assertIn("Close it", self.client.post("/api/mailspring/setup").text)
+            start.assert_not_called()
+            running.return_value = False
+            self.assertIn('"done": true', self.client.post("/api/mailspring/setup").text)
+            start.assert_called_once()
+        saved = json.loads(self.file.read_text())["*"]
+        self.assertEqual((saved["accounts"], saved["core"]["themes"], saved["core"]["theme"]), ([{"id": "1a"}], ["mine"], "ui-automatic"))
+        self.assertTrue(saved["core"]["mcp"]["enabled"] and saved["core"]["mcp"]["token"])
+        self.assertTrue((self.file.parent / "packages/a/lib/main.js").is_file())
+        self.assertEqual(list(self.file.parent.parent.rglob("evil.js")), [])
 
 
 class MailTests(unittest.TestCase):
