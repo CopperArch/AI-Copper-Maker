@@ -8,6 +8,9 @@ const SLASH_COMMANDS = [
   { cmd: 'compact', icon: '🗜', label: 'Compact',   desc: 'Summarize older messages into one summary message to free context (keeps the last few turns intact)' },
   { cmd: 'skills',  icon: '🧠', label: 'Skills',   desc: 'Open the skill library (auto-learned skills appear there)' },
   { cmd: 'agent',   icon: '🤖', label: 'Agent',    desc: 'Switch to autonomous Agent mode — /agent <task> pre-fills it' },
+  { cmd: 'plan',    icon: '📝', label: 'Plan',     desc: 'Plan mode on or off: the agent only looks and proposes, and changes nothing — /plan <task> starts right away' },
+  { cmd: 'undo',    icon: '↩',  label: 'Undo',     desc: 'Put back the files the last request in this chat changed (repeat to go further back)' },
+  { cmd: 'redo',    icon: '↪',  label: 'Redo',     desc: 'Bring back what /undo took away' },
   { cmd: 'model',   icon: '📦', label: 'Model',    desc: 'Focus the model picker' },
   { cmd: 'clear',   icon: '🧹', label: 'Clear',    desc: 'Empty this conversation (kept in the sidebar, history reset)' },
   { cmd: 'stop',    icon: '⏹',  label: 'Stop',     desc: 'Stop the current streaming response' },
@@ -35,6 +38,17 @@ function runSlashCommand(cmd, argText = '') {
         const ai = document.getElementById('chat-input');
         if (ai) { ai.value = argText; ai.style.height = 'auto'; ai.focus(); }
       }
+      break;
+    case 'plan':
+      setPlanMode(argText ? true : !currentConv()?.plan);
+      if (argText) {
+        document.getElementById('chat-input').value = argText;
+        sendMessage();
+      }
+      break;
+    case 'undo':
+    case 'redo':
+      moveAgentFiles(cmd);
       break;
     case 'model':
       document.getElementById('model-select').focus();
@@ -71,6 +85,32 @@ function maybeInterceptSlash(text) {
   }
   runSlashCommand(cmd, argText);
   return true;
+}
+
+// ── /undo and /redo: the files the agent changed ─────────────────────────────
+async function moveAgentFiles(direction) {
+  const conv = currentConv();
+  if (!conv) { showToast(`Nothing to ${direction} in this chat.`); return; }
+  if (activeStreams.has(conv.id)) { showToast('Wait for the current response to finish first.'); return; }
+  try {
+    const res = await fetch(`${API}/api/agent/${direction}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: conv.id }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `Could not ${direction}`);
+    const done = direction === 'undo' ? 'Undone' : 'Redone';
+    const lines = [...data.changed.map(p => `- ${done}: \`${p}\``),
+                   ...data.skipped.map(f => `- Left as it is: \`${f.path}\` (${f.reason})`)];
+    const text = `${data.changed.length ? `${done}.` : 'No files were changed.'}\n\n${lines.join('\n')}`;
+    conv.messages.push({ role: 'assistant', content: text });
+    // The model has to know too, or it goes on as if its edits were there.
+    ensureAgentHistory(conv).push({ role: 'user', content: `[The user pressed ${direction} on your last file changes.]\n${lines.join('\n')}` });
+    saveConvs();
+    if (currentConvId === conv.id) renderMessages();
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 // ── /compact: context compaction (opencode /compact) ─────────────────────────

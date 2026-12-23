@@ -55,6 +55,21 @@ CREATE TABLE IF NOT EXISTS permissions (
     responded_at INTEGER,
     FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS file_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    kept INTEGER NOT NULL,
+    before BLOB,
+    after BLOB,
+    undone INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_changes_session ON file_changes(session_id, undone, id);
+CREATE INDEX IF NOT EXISTS idx_file_changes_step ON file_changes(step_id);
 """
 
 # Added after the first release, so existing databases need ALTER TABLE.
@@ -244,7 +259,7 @@ def update_session_summary(conn: sqlite3.Connection, sid: str, summary_message_i
 
 
 def delete_session(conn: sqlite3.Connection, sid: str):
-    for table in ("messages", "usage", "permissions"):
+    for table in ("messages", "usage", "permissions", "file_changes"):
         conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (sid,))
     conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
     conn.commit()

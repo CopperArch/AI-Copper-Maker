@@ -172,7 +172,7 @@ async function runNextTurn(convId) {
     const res = await fetch(`${API}/api/agent`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, message: messageContent, conversation: cleanMessages, system, session_id: conv.id, tier: (conv.mode === 'agent' ? agentTier : 'free') }),
+      body: JSON.stringify({ model, message: messageContent, conversation: cleanMessages, system, session_id: conv.id, tier: (conv.mode === 'agent' ? agentTier : 'free'), plan: !!conv.plan }),
       signal: streamState.abortController.signal
     });
 

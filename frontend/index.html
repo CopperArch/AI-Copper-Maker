@@ -168,6 +168,7 @@
           <span id="queue-indicator" style="font-size:11px;color:var(--muted)"></span>
           <span class="system-toggle" onclick="toggleSystemPrompt()">⚙ System prompt</span>
           <span class="agent-mode-toggle" id="agent-mode-toggle" onclick="toggleAgentMode()" title="Agent task mode — same tool loop as before, just living in Chat; can escalate to a paid model">🤖 Agent</span>
+          <span class="agent-mode-toggle" id="plan-mode-toggle" onclick="setPlanMode(!currentConv()?.plan)" title="Plan mode: the agent looks around and proposes, but changes nothing">📝 Plan</span>
           <span id="agent-tier-indicator" style="font-size:11px;color:var(--muted);display:none"></span>
           <button class="btn btn-sm" id="agent-tier-btn" onclick="toggleAgentTier()" style="display:none;font-size:11px;padding:2px 10px;height:auto">⚡ free</button>
           <span style="font-size:11px;color:var(--muted);margin-left:auto">📎 Drop files or folders anywhere on chat</span>

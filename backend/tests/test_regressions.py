@@ -9,7 +9,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import backend_config
 import db
@@ -491,6 +491,99 @@ class CalendarTests(unittest.TestCase):
     def test_an_event_never_ends_before_it_starts(self):
         start, end = main._event_times({"start": "2026-05-01T10:00", "end": "2026-05-01T09:00"})
         self.assertEqual(start, end)
+
+
+class AgentFileTests(TempDbCase):
+    """Undo and redo, plan mode, and a project's own instructions."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = (self.dir / "home").resolve()
+        self.home.mkdir()
+        for name, value in (("BASE_PROJECTS", str(self.home)), ("_humanize_enabled", lambda: False),
+                            ("_wide_scan_roots", lambda: [self.home]), ("_relevant_skills_hint", lambda text: ""),
+                            ("_lsp_feedback_for_path", AsyncMock(return_value="")),
+                            ("_auto_distill_skill", AsyncMock())):
+            patcher = patch.object(main, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def ask(self, *calls, **request):
+        """One request to the agent, whose model makes the given tool calls."""
+        replies = ["```tool\n" + json.dumps({"name": n, "arguments": a}) + "\n```" for n, a in calls] + ["finished"]
+        with patch.object(main, "_call_cloud_model", AsyncMock(side_effect=[(r, None) for r in replies])) as model:
+            res = self.client.post("/api/agent", json={"model": "openai/x", "message": "go", "session_id": "s", **request})
+        self.prompts = [(c.args[2], c.args[1]) for c in model.call_args_list]
+        return [json.loads(line) for line in res.text.splitlines()]
+
+    def step(self, direction):
+        return self.client.post(f"/api/agent/{direction}", json={"session_id": "s"})
+
+    def text(self, name):
+        path = self.home / name
+        return path.read_bytes() if path.exists() else None
+
+    def test_undo_and_redo_follow_requests(self):
+        (self.home / "a.txt").write_bytes(b"one\r\ntwo\r\n")
+        self.ask(("edit_file", {"path": "a.txt", "old_string": "one", "new_string": "1"}),
+                 ("edit_file", {"path": "a.txt", "old_string": "two", "new_string": "2"}),
+                 ("write_file", {"path": "new/b.txt", "content": "b"}))
+        self.ask(("write_file", {"path": "a.txt", "content": "third"}))
+        self.assertEqual(self.step("undo").json()["skipped"], [])
+        self.assertEqual(self.text("a.txt"), b"1\r\n2\r\n")
+        self.assertEqual(len(self.step("undo").json()["changed"]), 2)
+        self.assertEqual((self.text("a.txt"), self.text("new/b.txt")), (b"one\r\ntwo\r\n", None))
+        self.assertEqual(self.step("undo").status_code, 404)
+        self.step("redo")
+        self.assertEqual((self.text("a.txt"), self.text("new/b.txt")), (b"1\r\n2\r\n", b"b"))
+        self.step("redo")
+        self.assertEqual(self.text("a.txt"), b"third")
+        self.assertEqual(self.step("redo").status_code, 404)
+
+    def test_undo_leaves_later_work_of_the_user_alone(self):
+        self.ask(("write_file", {"path": "a.txt", "content": "agent"}), ("write_file", {"path": "b.txt", "content": "agent"}))
+        (self.home / "a.txt").write_text("mine", encoding="utf-8")
+        result = self.step("undo").json()
+        self.assertEqual([Path(f["path"]).name for f in result["skipped"]], ["a.txt"])
+        self.assertEqual((self.text("a.txt"), self.text("b.txt")), (b"mine", None))
+
+    def test_a_new_change_ends_redo_and_other_chats_are_separate(self):
+        self.ask(("write_file", {"path": "a.txt", "content": "1"}))
+        self.ask(("write_file", {"path": "c.txt", "content": "c"}), session_id="other")
+        self.step("undo")
+        self.assertEqual((self.text("a.txt"), self.text("c.txt")), (None, b"c"))
+        self.ask(("write_file", {"path": "b.txt", "content": "2"}))
+        self.assertEqual(self.step("redo").status_code, 404)
+
+    def test_large_files_are_reported_not_damaged(self):
+        with patch.object(main.file_history, "MAX_BYTES", 10):
+            self.ask(("write_file", {"path": "a.txt", "content": "x" * 50}))
+        self.assertIn("too large", self.step("undo").json()["skipped"][0]["reason"])
+        self.assertEqual(self.text("a.txt"), b"x" * 50)
+
+    def test_plan_mode_changes_nothing(self):
+        (self.home / "a.txt").write_text("keep", encoding="utf-8")
+        events = self.ask(("write_file", {"path": "a.txt", "content": "x"}), ("run_command", {"command": "echo hi > b.txt"}),
+                          ("task", {"description": "write it"}), ("execute_code", {"language": "python", "code": "1"}),
+                          ("read_file", {"path": "a.txt"}), plan=True)
+        results = [e["result"] for e in events if e["type"] == "tool_result"]
+        self.assertTrue(all(r.startswith("Refused: plan mode") for r in results[:4]), results)
+        self.assertEqual(results[4], "keep")
+        self.assertEqual((self.text("a.txt"), self.text("b.txt")), (b"keep", None))
+        self.assertIn("PLAN MODE IS ON", self.prompts[0][0])
+        self.assertNotIn("- write_file(", self.prompts[0][0])
+
+    def test_project_instructions_are_read_once(self):
+        project = self.home / "p" / "src"
+        project.mkdir(parents=True)
+        (self.home / "AGENTS.md").write_text("not a project", encoding="utf-8")
+        (self.home / "p" / "AGENTS.md").write_text("Use tabs. " + "x" * 9000, encoding="utf-8")
+        (project / "a.py").write_text("1", encoding="utf-8")
+        self.ask(("read_file", {"path": "p/src/a.py"}), ("list_files", {"path": "p"}))
+        sent = "\n".join(str(m["content"]) for m in self.prompts[-1][1])
+        self.assertEqual(sent.count("Use tabs."), 1)
+        self.assertIn("cut off", sent)
+        self.assertNotIn("not a project", sent)
 
 
 if __name__ == "__main__":

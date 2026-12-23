@@ -18,6 +18,7 @@ import re
 import shutil
 import smtplib
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 import db
+import file_history
 from http_util import PROBE_TIMEOUT, http_client, iter_lines, normalize_usage, raise_for_stream, server_url
 from security import LocalOnlyMiddleware
 from storage import atomic_write, read_document, read_json, write_document
@@ -672,6 +674,7 @@ class AgentRequest(BaseModel):
     system: str = ""
     tier: str = "free"  # "free" | "paid" — picks teacher model from config
     session_id: str = ""  # frontend conversation id — keeps a chat pinned to one DB session
+    plan: bool = False  # look around and propose, change nothing
 
 class SudoPasswordRequest(BaseModel):
     password: str = ""
@@ -3087,6 +3090,30 @@ def _tool_grep_files(args: dict) -> str:
     return f"Found {len(results)} matching line(s):\n" + "\n".join(results)
 
 
+async def _save_agent_file(target: Path, text: str, newline: str, model: str) -> tuple[str, str]:
+    """Write a file for the agent, remembering the old version for /undo.
+    Returns the text as saved and a note about it for the model."""
+    old = target.read_bytes() if target.is_file() else None
+    note = ""
+    write_document(target, text, newline)
+    try:
+        # humanizer_academic pass (see _humanize_text): prose files get
+        # AI-writing patterns stripped. Saved first, so that a slow or failing
+        # model cannot lose the text.
+        if _humanize_enabled() and target.suffix.lower() in PROSE_EXTS:
+            humanized = await _humanize_text(model, text)
+            if humanized != text:
+                write_document(target, humanized, newline)
+                text = humanized
+                note = "\n\n[humanizer_academic skill applied before save — AI-writing patterns removed from the saved text]"
+    finally:
+        try:
+            file_history.record(target, old)
+        except (OSError, sqlite3.Error) as e:
+            logger.warning("Undo will not cover %s: %s", target.name, e)
+    return text, note
+
+
 async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: bool = True) -> str:
     try:
         if name == "execute_code":
@@ -3157,18 +3184,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
                 if target.is_file() else (None, "\n")
             if before is not None and before.count("\r\n") == before.count("\n") > 0:
                 before, newline = before.replace("\r\n", "\n"), "\r\n"
-            content = req.content
-            write_document(target, content, newline)
-            # humanizer_academic pre-save pass (see _humanize_text): prose
-            # files get AI-writing patterns stripped before the save is
-            # final. The note tells the model (and the user) it happened.
-            note = ""
-            if _humanize_enabled() and target.suffix.lower() in PROSE_EXTS:
-                humanized = await _humanize_text(model, content)
-                if humanized != content:
-                    write_document(target, humanized, newline)
-                    content = humanized
-                    note = "\n\n[humanizer_academic skill applied before save — AI-writing patterns removed from the saved text]"
+            content, note = await _save_agent_file(target, req.content, newline, model)
             if before is None:
                 return f"Created {req.path} ({len(content)} bytes){note}"
             return f"Wrote {req.path} ({len(content)} bytes)\n\n{_unified_diff(before, content, req.path)}{note}"
@@ -3183,15 +3199,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
             if not target.is_file():
                 if req.old_string:
                     return f"Error: {req.path} doesn't exist yet. To create it, call edit_file with old_string=\"\" and new_string set to the full file content."
-                content = req.new_string
-                write_document(target, content)
-                note = ""
-                if _humanize_enabled() and target.suffix.lower() in PROSE_EXTS:
-                    humanized = await _humanize_text(model, content)
-                    if humanized != content:
-                        write_document(target, humanized)
-                        content = humanized
-                        note = "\n\n[humanizer_academic skill applied before save — AI-writing patterns removed from the saved text]"
+                content, note = await _save_agent_file(target, req.new_string, "\n", model)
                 return f"Created {req.path} ({len(content)} bytes){note}"
             try:
                 before, newline = read_document(target)
@@ -3222,14 +3230,7 @@ async def execute_tool(name: str, args: dict, model: str = "", allow_subagents: 
                         f"First line of the match: {first_line}")
             after = before.replace(req.old_string, req.new_string) if req.replace_all else \
                 before.replace(req.old_string, req.new_string, 1)
-            write_document(target, after, newline)
-            note = ""
-            if _humanize_enabled() and target.suffix.lower() in PROSE_EXTS:
-                humanized = await _humanize_text(model, after)
-                if humanized != after:
-                    write_document(target, humanized, newline)
-                    after = humanized
-                    note = "\n\n[humanizer_academic skill applied before save — AI-writing patterns removed from the saved text]"
+            after, note = await _save_agent_file(target, after, newline, model)
             return f"Edited {req.path} ({occurrences if req.replace_all else 1} replacement(s))\n\n{_unified_diff(before, after, req.path)}{note}"
 
         elif name == "list_files":
@@ -5933,10 +5934,56 @@ def _core_lessons_text() -> str:
     return f"\nLessons learned from real incidents (see core_lessons.json for the full list with reasoning):\n{body}\n"
 
 
-def _agent_tool_instructions() -> str:
+# Tools that only look. Plan mode allows nothing else.
+PLAN_TOOLS = {"web_search", "read_file", "list_files", "search_files", "find_file", "grep_files",
+              "semantic_search", "get_skill", "check_command", "todo_write"}
+
+PLAN_INSTRUCTIONS = """PLAN MODE IS ON. This overrides every instruction above about doing the work yourself.
+- Only look: read, list and search. Do not change files, run commands or install anything; those tools are switched off.
+- Finish with a plan the user can approve: what you found (with file names and line numbers), the changes file by file, and how to check that they work. Name open questions.
+- Do not claim that anything has been changed. The user turns plan mode off when they want the work done."""
+
+PROJECT_RULES_MAX = 8000
+
+
+def _project_rules(tool_name: str, args: dict, conv: list) -> str:
+    """The AGENTS.md (or CLAUDE.md) of the project a tool has just touched,
+    the first time that happens in a conversation. The nearest one counts."""
+    raw = str(args.get("path") or "")
+    if not raw or tool_name not in ("read_file", "write_file", "edit_file", "list_files", "grep_files",
+                                    "search_files", "run_command"):
+        return ""
+    target = _resolve_in_base(raw, Path(BASE_PROJECTS).resolve())
+    roots = {r.resolve() for r in _wide_scan_roots()}
+    if not any(target.is_relative_to(r) for r in roots):
+        return ""
+    folder = target if target.is_dir() else target.parent
+    while folder not in roots and folder != folder.parent:
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            rules = folder / name
+            if not rules.is_file():
+                continue
+            marker = f"[Project instructions from {rules}]"
+            if rules == target or any(marker in str(m.get("content", "")) for m in conv):
+                return ""
+            try:
+                with open(rules, encoding="utf-8", errors="replace") as f:
+                    text = f.read(PROJECT_RULES_MAX + 1)
+            except OSError:
+                return ""
+            if len(text) > PROJECT_RULES_MAX:
+                text = text[:PROJECT_RULES_MAX] + "\n...[cut off; read the file for the rest]"
+            return f"\n\n{marker}\nFollow these when working in {folder}, unless the user says otherwise:\n{text}"
+        folder = folder.parent
+    return ""
+
+
+def _agent_tool_instructions(plan: bool = False) -> str:
     lines = []
     for t in TOOLS:
         fn = t["function"]
+        if plan and fn["name"] not in PLAN_TOOLS:
+            continue
         params = (fn.get("parameters") or {}).get("properties", {})
         required = set((fn.get("parameters") or {}).get("required", []))
         arg_desc = ", ".join(f'"{p}"' + ("" if p in required else " (optional)") for p in params) or "no arguments"
@@ -6729,7 +6776,7 @@ def _tool_call_signature(name: str, args: dict) -> str:
 
 async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str = "",
                        allow_sudo: bool = True, allow_subagents: bool = True, tier: str = "free",
-                       continuous: bool = True):
+                       continuous: bool = True, plan: bool = False):
     """Runs the tool-use agent loop, yielding structured event dicts. Shared by
     the interactive /api/agent endpoint (streamed to the browser), scheduled
     routine execution (collected into a final result), and the `task` tool's
@@ -6739,6 +6786,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
     human-gate into a plain refusal — used by subagents, which must never put
     a password prompt in front of the user with no visible step to attribute
     it to.
+    plan=True only lets it look around and answer with a plan.
     tier="paid" swaps in the paid frontier teacher model from config.
     continuous=True keeps the loop running through errors and tool results
     automatically rather than stopping on the first failure — the agent
@@ -6817,8 +6865,8 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
                 pass  # best-effort — never kill the turn over a failed compaction
 
         system_msg = {"role": "system", "content":
-                      build_system_prompt(system or UNCENSORED_SYSTEM) + "\n\n" + _agent_tool_instructions()
-                      + (("\n\n" + _hint) if _hint else "")}
+                      build_system_prompt(system or UNCENSORED_SYSTEM) + "\n\n" + _agent_tool_instructions(plan)
+                      + (("\n\n" + _hint) if _hint else "") + (("\n\n" + PLAN_INSTRUCTIONS) if plan else "")}
         messages = [system_msg] + conv
 
         # turn 0's user message is already the last entry in `conv` (the caller
@@ -6961,7 +7009,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
         tool_spec, cut_at = _extract_tool_call(response_text)
         if not tool_spec:
             conv.append({"role": "assistant", "content": response_text})
-            if used_learnable_tool:
+            if used_learnable_tool and not plan:
                 asyncio.create_task(_auto_distill_skill(model, conv))
             yield {"type": "done", "content": response_text, "conversation": conv, "usage": usage}
             return
@@ -7007,7 +7055,10 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
         # NOPASSWD) sudo with no human in the loop. Over-triggering on the
         # word "sudo" appearing in some echoed string is fine: the worst case
         # is an unnecessary prompt, which is the safe direction to err.
-        if tool_name == "run_command" and _would_kill_own_server(tool_args.get("command", "")):
+        if plan and tool_name not in PLAN_TOOLS:
+            result = (f"Refused: plan mode is on, so {tool_name} is switched off. Keep to reading and "
+                      f"searching, then answer with the plan.")
+        elif tool_name == "run_command" and _would_kill_own_server(tool_args.get("command", "")):
             result = (
                 "Refused: this command would kill AI Copper Maker's own backend process "
                 "(this app always listens on port 8081) — that crashes the app you're "
@@ -7057,7 +7108,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
         # model sees its own type/syntax errors and self-corrects instead of
         # declaring victory over broken code. Empty string when LSP is off or
         # the file is clean.
-        if tool_name in ("edit_file", "write_file"):
+        if tool_name in ("edit_file", "write_file") and not plan:
             result += await _lsp_feedback_for_path(str(tool_args.get("path", "")))
         if tool_name in ("edit_file", "write_file") and not result.startswith("Error"):
             # The files changed, so running the same test or reading the same
@@ -7072,7 +7123,8 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
         # the model will "see" its own unexecuted call in history next turn
         # and fabricate a result for it instead of actually issuing it.
         conv.append({"role": "assistant", "content": response_text[:cut_at]})
-        conv.append({"role": "tool", "content": f"Result of {tool_name}: {_clip_for_model(result)}"})
+        conv.append({"role": "tool", "content": f"Result of {tool_name}: {_clip_for_model(result)}"
+                                                + _project_rules(tool_name, tool_args, conv)})
 
     # Fell through every turn without the model ever giving a plain (no
     # tool-call) response — max_turns is exhausted. response_text here is
@@ -7086,7 +7138,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
         f"rather than treat my last, unexecuted step as a real answer:\n\n{response_text}"
     )
     conv.append({"role": "assistant", "content": honest_text})
-    if used_learnable_tool:
+    if used_learnable_tool and not plan:
         asyncio.create_task(_auto_distill_skill(model, conv))
     yield {"type": "done", "content": honest_text, "conversation": conv, "usage": usage}
 
@@ -7155,8 +7207,9 @@ async def agent_loop(req: AgentRequest):
         # Stored in the browser's own message format, so a chat reloaded from
         # the database looks the same as it did live.
         produced: list[dict] = []
+        file_history.current.set((session_id, uuid.uuid4().hex))
         try:
-            async for event in _agent_turns(req.model, conv, system=req.system, tier=req.tier):
+            async for event in _agent_turns(req.model, conv, system=req.system, tier=req.tier, plan=req.plan):
                 kind = event["type"]
                 if kind in ("tool_call", "tool_result"):
                     produced.append({"role": kind, **{k: v for k, v in event.items() if k != "type"}})
@@ -7171,6 +7224,29 @@ async def agent_loop(req: AgentRequest):
                 logger.error("Could not save the chat history of %s: %s", session_id, e)
 
     return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+class FileStepRequest(BaseModel):
+    session_id: str
+
+
+def _move_file_step(req: FileStepRequest, undo: bool) -> dict:
+    with db.connection() as conn:
+        result = file_history.move(conn, req.session_id, undo)
+    if result is None:
+        raise HTTPException(404, f"Nothing to {'undo' if undo else 'redo'} in this chat.")
+    return result
+
+
+@app.post("/api/agent/undo")
+def undo_agent_files(req: FileStepRequest):
+    """Put back the files the last request in this chat changed."""
+    return _move_file_step(req, True)
+
+
+@app.post("/api/agent/redo")
+def redo_agent_files(req: FileStepRequest):
+    return _move_file_step(req, False)
 
 
 @app.post("/api/agent/summarize")

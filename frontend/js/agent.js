@@ -38,6 +38,7 @@ function applyAgentModeUI() {
   const isAgentConv = currentConv()?.mode === 'agent';
   const t = document.getElementById('agent-mode-toggle');
   if (t) t.classList.toggle('active', !!agentModeOn || !!isAgentConv);
+  document.getElementById('plan-mode-toggle')?.classList.toggle('active', !!currentConv()?.plan);
   const tierBtn = document.getElementById('agent-tier-btn');
   const tierInd = document.getElementById('agent-tier-indicator');
   const showTier = !!agentModeOn && !!isAgentConv;
@@ -47,6 +48,15 @@ function applyAgentModeUI() {
   if (input) input.placeholder = agentModeOn
     ? 'Describe what you want the agent to do… (Shift+Enter for new line)'
     : 'Ask the AI to build something... (Shift+Enter for new line)';
+}
+
+// Plan mode belongs to a chat, so switching chats cannot leave it on unseen.
+function setPlanMode(on) {
+  if (!currentConv()) newConversation();
+  currentConv().plan = !!on;
+  saveConvs();
+  applyAgentModeUI();
+  showToast(on ? '📝 Plan mode on: the agent only looks and proposes.' : 'Plan mode off: the agent can make changes again.');
 }
 
 function setAgentMode(on) {

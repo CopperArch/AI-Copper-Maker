@@ -736,7 +736,6 @@ class TestPumpStreamer(unittest.TestCase):
     def setUp(self):
         self._test_cache = tempfile.mkdtemp(prefix="pump-test-cache-")
         os.environ["AIRLLM_CACHE_DIR"] = self._test_cache
-        import airllm_server  # noqa: E402 — needed for _pump_streamer
 
     def tearDown(self):
         shutil.rmtree(self._test_cache, ignore_errors=True)
