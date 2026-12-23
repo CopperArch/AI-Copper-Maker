@@ -1139,6 +1139,62 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual(http_util.server_url("OLLAMA_HOST", 11434), expected)
 
 
+class BlankGameTests(unittest.TestCase):
+    PAGE = """<canvas></canvas><script src="config.js"></script><script>
+const pen = document.querySelector('canvas').getContext('2d');
+const car = new Image();
+function loop() { pen.drawImage(car, 0, 0); requestAnimationFrame(loop); }
+</script>"""
+
+    def pictures(self, **files):
+        files = {name.replace("_", "."): text for name, text in files.items()}
+        return [(name, what) for name, what in project_check._game_problems(files) if "pictures" in what]
+
+    def test_a_blank_canvas_is_repaired_where_the_drawing_is(self):
+        files = {"index.html": self.PAGE, "config.js": "const CONFIG = {" + "a: 1," * 500 + "};"}
+        self.assertEqual(project_check._main_script(files), "index.html")
+        files = {"index.html": '<script src="config.js"></script><script src="game.js"></script>', "config.js": files["config.js"], "game.js": "requestAnimationFrame(loop)"}
+        self.assertEqual(project_check._main_script(files), "game.js")
+
+    def test_pictures_that_nobody_made_are_reported(self):
+        self.assertEqual([name for name, _ in self.pictures(index_html=self.PAGE, config_js="")], ["index.html"])
+        loaded = "const car = new Image(); car.src = 'assets/car.png'; pen.drawImage(car, 0, 0);"
+        page = '<script src="game.js"></script>'
+        self.assertIn("assets/car.png", self.pictures(index_html=page, game_js=loaded)[0][1])
+        for fine in ("if (car.complete) " + loaded, loaded.replace("assets/car.png", "data:image/png;base64,AA"), "pen.drawImage(buffer, 0, 0)"):
+            self.assertEqual(self.pictures(index_html=page, game_js=fine), [], fine)
+
+
+class SmallChangesTests(unittest.TestCase):
+    OLD = "let a = 1;  \nlet b = 2;\nlet a2 = 1;\n"
+
+    def change(self, *pairs):
+        return project_check._changed("Sure:\n" + "\n".join(f"<<<<<<< SEARCH\n{a}\n=======\n{b}\n>>>>>>> REPLACE" for a, b in pairs), self.OLD)
+
+    def test_only_changes_that_fit_exactly_once_are_made(self):
+        self.assertEqual(self.change(("let a = 1;\nlet b = 2;", "let a = 5;\\n"), ("let a2 = 1;", "")), "let a = 5;\\n\n\n")
+        self.assertIsNone(self.change(("let b = 2;", "x"), ("let c = 3;", "y")))
+        self.assertIsNone(self.change(("", "x")))
+        self.assertEqual(self.change(("  let b = 2;", "let b = 3;")), self.OLD.replace("b = 2", "b = 3"))
+        self.assertIsNone(project_check._changed("no changes", self.OLD))
+
+    def test_long_files_are_changed_and_not_written_again(self):
+        async def ask(model, prompt):
+            asked.append(prompt)
+            yield {"type": "text", "text": answers.pop(0)}
+
+        async def run():
+            answer = await project_check.repair_project(project_check.RepairRequest(model="m", app_name="x", content=project_check.write_files({"game.js": code}), errors=["game.js is stuck"]))
+            return [json.loads(line) async for line in answer.body_iterator][-1]
+        code, asked = "let x = 260;\n" + "// filler\n" * 900, []
+        answers = ["<<<<<<< SEARCH\nlet x = 260;\n=======\nlet x = 80;\n>>>>>>> REPLACE"]
+        with patch.object(project_check, "_ask", ask):
+            done = asyncio.run(run())
+        self.assertIn("Answer only with the changes", asked[0])
+        self.assertEqual(done["files"]["game.js"], code.replace("260", "80"))
+        self.assertEqual((done["fixed"], done["problems"]), (["game.js"], []))
+
+
 class ProjectCheckTests(unittest.TestCase):
     """Finding and repairing what is broken in a generated project, and the map of a code base."""
 

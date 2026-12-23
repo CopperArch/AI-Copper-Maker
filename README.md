@@ -51,6 +51,7 @@ Free software under the [GNU General Public License 3.0](LICENSE): use it, chang
 - **Mail through Mailspring** — press "Set up mail" and sign in to Google, Outlook, Yahoo, iCloud and others the normal way, with nothing to register. The button installs [Mailspring](https://github.com/Foundry376/Mailspring) (free, GPL-3.0) with the [Addon Springmail](https://github.com/CopperArch/addon-springmail) plugins. It keeps your sign-ins; this app reads, sorts and sends through its local interface.
 - **Sign in with Google without Mailspring** — for Gmail and Google Calendar. The one-time registration is down to five steps and choosing one file. Signing in again renews the account.
 - **No limit on length** — when a model reaches its own maximum halfway through, the next one goes on from there, until everything is written. If all free models are busy, the app waits and tries again. Repairs go on for as long as they solve something.
+- **Checks that you can really play it** — the app holds down the direction keys and notices when the player is stuck or the keys do nothing, and when a game draws pictures that do not exist. In long files only the lines at fault are changed, which can take seconds instead of minutes.
 - **Usable at once** — run or save the game as soon as it is written. The app goes on repairing it, and you can stop that at any time without losing anything.
 - **No size or time limits** on reading apps and games or downloading remakes.
 
