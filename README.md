@@ -1,4 +1,4 @@
-# AI Copper Maker REV 1.5.0
+# AI Copper Maker REV 1.5.1
 
 <p align="center"><img src="frontend/assets/logo.png" alt="AI Copper Maker" width="640"></p>
 
@@ -12,12 +12,13 @@ Free software under the [GNU General Public License 3.0](LICENSE): use it, chang
 
 ---
 
-## REV 1.5.0 (v1.5.0) — What's New
+## REV 1.5.1 (v1.5.1) — What's New
 
 ### Free models without a key to copy
 - **Sign in with OpenRouter** — press the button under the model picker, sign in once, and use any model of your account. You can also paste a key there.
 - **Free online models are in the picker** — the list is OpenRouter's own, as it is that hour. Pick one and go. OpenRouter needs an account (free, no card) and limits how many free messages you can send a day.
 - **Get a key** — every provider's name and button open the page where that provider hands out keys.
+- **Busy models no longer stop you** — when a free model is overloaded, other free ones are tried and the answer says which one replied. Claude is asked again when it is busy, and errors are shown in plain words.
 
 ### Make a game like one you enjoy
 - **Just ask** — type *make me a game like …* in the chat. You get an original game of that kind, with its own name, characters, art, levels and music.

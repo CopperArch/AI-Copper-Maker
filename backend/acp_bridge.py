@@ -106,7 +106,7 @@ class CopperMakerAgent(Agent):
     ) -> InitializeResponse:
         return InitializeResponse(
             protocol_version=protocol_version,
-            agent_info=Implementation(name="ai-copper-maker", version="1.5.0"),
+            agent_info=Implementation(name="ai-copper-maker", version="1.5.1"),
         )
 
     async def new_session(
