@@ -73,7 +73,7 @@ jobs:
         run: |
           for log in install.log ~/Library/Logs/LLMCoder/stderr.log /tmp/ollama.log; do
             [ -s "$log" ] || continue
-            echo "::error title=$(basename "$log")::$(tail -n 25 "$log" | perl -pe 's/\e\[[0-9;]*m//g; s/%/%25/g; s/\r/ /g; s/\n/%0A/')"
+            echo "::error title=$(basename "$log")::$(tail -n 25 "$log" | perl -pe 's/\e\[[0-9;]*m//g; s/%/%25/g; s/.*\r(?=.)//; s/\r//; s/\n/%0A/')"
           done
 
   docker:
