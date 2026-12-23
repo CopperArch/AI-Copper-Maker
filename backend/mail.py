@@ -127,7 +127,7 @@ async def google_oauth_login(request: Request):
         "response_type": "code",
         "scope": GOOGLE_OAUTH_SCOPES,
         "access_type": "offline",       # needed to get a refresh_token back
-        "prompt": "consent",            # forces a fresh refresh_token every time
+        "prompt": "select_account consent",  # consent: forces a fresh refresh_token every time
         "state": state,
     }
     url = f"https://accounts.google.com/o/oauth2/v2/auth?{httpx.QueryParams(params)}"
@@ -151,7 +151,11 @@ async def google_oauth_callback(request: Request, code: str = "", state: str = "
             "redirect_uri": _google_redirect_uri(request),
         })
         if r.status_code != 200:
-            return RedirectResponse("/?google_oauth_error=token_exchange_failed")
+            try:
+                why = r.json().get("error_description") or r.json().get("error")
+            except ValueError:
+                why = f"HTTP {r.status_code}"
+            return RedirectResponse(f"/?{httpx.QueryParams(google_oauth_error=f'Google said: {why}')}")
         tokens = r.json()
         access_token = tokens["access_token"]
         refresh_token = tokens.get("refresh_token", "")
@@ -169,7 +173,7 @@ async def google_oauth_callback(request: Request, code: str = "", state: str = "
     pending_id = uuid.uuid4().hex
     _OAUTH_PENDING[pending_id] = {
         "email": email, "refresh_token": refresh_token, "access_token": access_token,
-        "calendars": calendars, "created": time.time(),
+        "calendars": calendars, "mail": "https://mail.google.com/" in tokens.get("scope", GOOGLE_OAUTH_SCOPES), "created": time.time(),
     }
     return RedirectResponse(f"/?google_oauth_pending={pending_id}")
 
@@ -179,7 +183,7 @@ async def google_oauth_pending(pending_id: str):
     p = _OAUTH_PENDING.get(pending_id)
     if not p:
         raise HTTPException(404, "That sign-in has expired — try again.")
-    return {"email": p["email"], "calendars": p["calendars"]}
+    return {"email": p["email"], "calendars": p["calendars"], "mail": p["mail"]}
 
 class GoogleOAuthConfirm(BaseModel):
     pending_id: str
@@ -192,15 +196,24 @@ async def google_oauth_confirm(req: GoogleOAuthConfirm):
     p = _OAUTH_PENDING.pop(req.pending_id, None)
     if not p:
         raise HTTPException(404, "That sign-in has expired — try again.")
+    if req.import_email and not p["mail"]:
+        raise HTTPException(400, "Google was not allowed to share your mail. Sign in again and tick the box for Gmail.")
 
     data = _load_google_oauth()
-    account_id = uuid.uuid4().hex[:12]
-    data.setdefault("accounts", []).append({
-        "id": account_id, "email": p["email"], "refresh_token": p["refresh_token"],
-    })
+    known = next((a for a in data.setdefault("accounts", []) if a["email"] == p["email"]), None)
+    if known:  # signed in again: what uses the account goes on with the new token
+        known["refresh_token"] = p["refresh_token"] or known["refresh_token"]
+    else:
+        known = {"id": uuid.uuid4().hex[:12], "email": p["email"], "refresh_token": p["refresh_token"]}
+        data["accounts"].append(known)
+    account_id = known["id"]
     _save_google_oauth(data)
 
-    if req.import_email:
+    def has(file: Path, **more) -> bool:
+        wanted = {"google_account_id": account_id, **more}
+        return any(all(a.get(k) == v for k, v in wanted.items()) for a in core._load_json_list(file))
+
+    if req.import_email and not has(core.EMAIL_ACCOUNTS_FILE):
         accounts = core._load_json_list(core.EMAIL_ACCOUNTS_FILE)
         accounts.append({
             "id": uuid.uuid4().hex[:12], "label": f"{p['email']} (Google Sign-In)", "provider": "gmail",
@@ -211,7 +224,7 @@ async def google_oauth_confirm(req: GoogleOAuthConfirm):
         })
         core._save_json_list(core.EMAIL_ACCOUNTS_FILE, accounts)
 
-    if req.import_calendar:
+    if req.import_calendar and not has(core.CALENDAR_ACCOUNTS_FILE, calendar_id=req.calendar_id):
         accounts = core._load_json_list(core.CALENDAR_ACCOUNTS_FILE)
         accounts.append({
             "id": uuid.uuid4().hex[:12], "label": f"{p['email']} (Google Sign-In)", "provider": "google",
@@ -242,6 +255,9 @@ async def _google_access_token(google_account_id: str) -> str:
             "refresh_token": acc["refresh_token"], "grant_type": "refresh_token",
         })
         if r.status_code != 200:
+            if "invalid_grant" in r.text:
+                raise RuntimeError(f"Google has ended the sign-in of {acc['email']}. Press \"Sign in with Google\" again. If this happens "
+                                   "every week, press \"Publish app\" in Google's console (step 3 of the Google setup).")
             raise RuntimeError(f"Google token refresh failed: {r.text[:300]}")
         return r.json()["access_token"]
 
@@ -396,7 +412,7 @@ async def _access_token(account: dict) -> str:
 # calendar app) without needing per-provider write access.
 
 EMAIL_PROVIDERS = {
-    "gmail":    {"label": "Gmail",                      "imap_host": "imap.gmail.com",        "imap_port": 993, "smtp_host": "smtp.gmail.com",      "smtp_port": 587, "smtp_ssl": False, "key_url": "https://myaccount.google.com/apppasswords", "note": "Google wants an app password instead of your normal one (2-Step Verification must be on), or use \"Sign in with Google\" above."},
+    "gmail":    {"label": "Gmail",                      "imap_host": "imap.gmail.com",        "imap_port": 993, "smtp_host": "smtp.gmail.com",      "smtp_port": 587, "smtp_ssl": False, "key_url": "https://myaccount.google.com/apppasswords", "note": "Press \"Sign in with Google\" above. Or use an app password, which works at once but needs 2-Step Verification to be on."},
     "outlook":  {"label": "Outlook / Hotmail / Microsoft 365", "imap_host": "outlook.office365.com", "imap_port": 993, "smtp_host": "smtp.office365.com",  "smtp_port": 587, "smtp_ssl": False, "note": "Press \"Sign in with Microsoft\" above. Microsoft does not accept passwords from mail programs."},
     "yahoo":    {"label": "Yahoo Mail",                 "imap_host": "imap.mail.yahoo.com",   "imap_port": 993, "smtp_host": "smtp.mail.yahoo.com", "smtp_port": 587, "smtp_ssl": False, "key_url": "https://login.yahoo.com/account/security/app-passwords", "note": "Yahoo wants an app password instead of your normal one."},
     "icloud":   {"label": "iCloud Mail",                "imap_host": "imap.mail.me.com",      "imap_port": 993, "smtp_host": "smtp.mail.me.com",    "smtp_port": 587, "smtp_ssl": False, "note": "Generate an app-specific password at appleid.apple.com."},
@@ -559,6 +575,11 @@ async def add_email_account(acc: EmailAccount):
             data[field] = data[field].strip()
     if not data.get("username"):
         data["username"] = data["email"]
+    if data["provider"] == "gmail":
+        # Google shows an app password in four groups, with spaces in between
+        data["app_password"] = "".join(data["app_password"].split())
+        if not re.fullmatch(r"[a-zA-Z]{16}", data["app_password"]):
+            raise HTTPException(400, "That is not a Google app password: those have 16 letters. Your normal Google password does not work here.")
     # Verify the credentials actually work before saving — otherwise a typo'd
     # or non-app-specific password (Gmail/Outlook/etc. reject your normal
     # account password over IMAP) silently "succeeds" here and only surfaces
@@ -566,6 +587,8 @@ async def add_email_account(acc: EmailAccount):
     try:
         await asyncio.to_thread(_test_imap_login, data["imap_host"], data["imap_port"], data["username"], data["app_password"])
     except imaplib.IMAP4.error as e:
+        if data["provider"] == "gmail" and "AUTHENTICATIONFAILED" in str(e):
+            raise HTTPException(400, "Google did not accept this address and app password. Check the address, and make the app password while signed in to that same account.")
         raise HTTPException(400, f"Login failed — check your email/app password: {e}")
     except Exception as e:
         raise HTTPException(400, f"Couldn't connect to {data['imap_host']}:{data['imap_port']} — {e}")

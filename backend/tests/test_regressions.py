@@ -4,6 +4,7 @@ import base64
 import contextlib
 import hashlib
 import io
+import imaplib
 import json
 import os
 import pickle
@@ -712,6 +713,33 @@ class SignInTests(unittest.TestCase):
             asyncio.run(calendars._push_to_google_calendar(account, {"title": "Lunch", "start": "2026-12-24T12:00"}, token))
             self.assertEqual(seen[-1].headers["authorization"], "Bearer at")
             self.assertRegex(json.loads(seen[-1].content)["start"]["dateTime"], r"[+-]\d\d:\d\d$")
+
+            # Signing in once more renews the account and adds no second one
+            state = parse_qs(urlsplit(client.get("/api/oauth/google/login").headers["location"]).query)["state"][0]
+            back = client.get("/api/oauth/google/callback", params={"code": "c", "state": state})
+            pending = parse_qs(urlsplit(back.headers["location"]).query)["google_oauth_pending"][0]
+            client.post("/api/oauth/google/confirm", json={"pending_id": pending, "import_email": True, "import_calendar": True})
+            for file, count in ((core.EMAIL_ACCOUNTS_FILE, 1), (core.CALENDAR_ACCOUNTS_FILE, 1)):
+                self.assertEqual(len(core._load_json_list(file)), count)
+            self.assertEqual(len(mail._load_google_oauth()["accounts"]), 1)
+
+            refused = httpx.MockTransport(lambda _: httpx.Response(400, json={"error": "invalid_grant", "error_description": "Bad Request"}))
+            with patch.object(mail, "http_client", lambda **_: httpx.AsyncClient(transport=refused)):
+                with self.assertRaisesRegex(RuntimeError, "Sign in with Google"):
+                    asyncio.run(mail._google_access_token(account["google_account_id"]))
+                state = parse_qs(urlsplit(client.get("/api/oauth/google/login").headers["location"]).query)["state"][0]
+                self.assertIn("Bad+Request", client.get("/api/oauth/google/callback", params={"code": "c", "state": state}).headers["location"].replace("%20", "+"))
+
+    def test_a_google_app_password_may_have_spaces(self):
+        account = {"label": "a", "provider": "gmail", "email": "ann@gmail.com", "imap_host": "imap.gmail.com", "smtp_host": "smtp.gmail.com"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(core, "EMAIL_ACCOUNTS_FILE", Path(tmp) / "e.json"), \
+                patch.object(mail, "_test_imap_login") as login:
+            client = TestClient(main.app, base_url="http://127.0.0.1:8081")
+            self.assertEqual(client.post("/api/email/accounts", json={**account, "app_password": "abcd\u00a0efgh ijkl mnop "}).status_code, 200)
+            self.assertEqual(login.call_args.args[-1], "abcdefghijklmnop")
+            self.assertIn("16 letters", client.post("/api/email/accounts", json={**account, "app_password": "my password"}).json()["detail"])
+            login.side_effect = imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials (Failure)")
+            self.assertIn("Google did not accept", client.post("/api/email/accounts", json={**account, "app_password": "abcdefghijklmnop"}).json()["detail"])
 
 
 class MicrosoftSignInTests(unittest.TestCase):

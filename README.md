@@ -48,6 +48,7 @@ Free software under the [GNU General Public License 3.0](LICENSE): use it, chang
 
   Unreal Engine games and encrypted games cannot be read; for those it goes by what is written about them. On ARM64 Linux there are no builds of the tools for Godot, GameMaker and own engines. How good the result gets depends on the model: a small game can come out well, a huge one will not. Only read games you have the right to.
 - **Free models write at once** — they no longer think for minutes before a project or repair, and you see the text as it is written. You can stop at any time and keep it.
+- **Sign in with Google** — the usual Google window for Gmail and Calendar, right in the empty mailbox. The one-time registration is down to five steps and choosing one file. Signing in again renews the account.
 - **No limit on length** — when a model reaches its own maximum halfway through, the next one goes on from there, until everything is written. If all free models are busy, the app waits and tries again. Repairs go on for as long as they solve something.
 - **Usable at once** — run or save the game as soon as it is written. The app goes on repairing it, and you can stop that at any time without losing anything.
 - **No size or time limits** on reading apps and games or downloading remakes.

@@ -1,10 +1,26 @@
 // ── Google Sign-In (OAuth) ───────────────────────────────────────────────────
 
-function toggleGoogleOAuthSetup() {
+function toggleGoogleOAuthSetup(show) {
   const box = document.getElementById('google-oauth-setup');
-  const showing = box.style.display !== 'none';
-  box.style.display = showing ? 'none' : 'flex';
-  if (!showing) document.getElementById('google-redirect-uri-hint').textContent = `${location.origin}/api/oauth/google/callback`;
+  box.style.display = show ?? box.style.display === 'none' ? 'flex' : 'none';
+}
+
+// The file Google offers right after a client is made
+async function readGoogleClientFile(input) {
+  const status = document.getElementById('google-oauth-setup-status');
+  try {
+    const file = JSON.parse(await input.files[0].text());
+    const client = file.installed || file.web;
+    if (!client?.client_id || !client.client_secret) throw new Error();
+    document.getElementById('google-client-id').value = client.client_id;
+    document.getElementById('google-client-secret').value = client.client_secret;
+  } catch {
+    status.textContent = 'That is not the file from Google. It is called client_secret_….json.';
+    return;
+  } finally {
+    input.value = '';
+  }
+  await saveGoogleOAuthConfig();
 }
 
 async function saveGoogleOAuthConfig() {
@@ -20,7 +36,7 @@ async function saveGoogleOAuthConfig() {
     if (!r.ok) throw new Error('Save failed');
     document.getElementById('google-client-id').value = '';
     document.getElementById('google-client-secret').value = '';
-    status.textContent = '✓ Saved — click "Sign in with Google" to try it.';
+    status.textContent = '✓ Saved. Now press "Sign in with Google".';
   } catch (err) {
     status.textContent = 'Error: ' + err.message;
   }
@@ -36,7 +52,10 @@ async function startGoogleSignIn() {
     const r = await fetch(`${API}/api/oauth/google/config`);
     const { configured } = await r.json();
     if (!configured) {
-      alert('Google sign-in isn\'t set up yet — open "⚙ Google setup" above and follow the one-time steps first.');
+      switchTab('email');
+      document.getElementById('email-setup').style.display = 'flex';
+      toggleGoogleOAuthSetup(true);
+      document.getElementById('google-oauth-setup').scrollIntoView({ block: 'nearest' });
       return;
     }
   } catch {
@@ -83,7 +102,8 @@ async function processGoogleOAuthResult(pendingId, error) {
   if (error) {
     alert(error === 'not_configured'
       ? 'Google sign-in isn\'t set up yet — open "⚙ Google setup" above and follow the one-time steps first.'
-      : 'Google sign-in failed: ' + error);
+      : error === 'access_denied' ? 'You did not allow the app to use your Google account, so nothing was added.'
+      : 'Google sign-in failed. ' + error);
     return;
   }
   try {
@@ -106,7 +126,7 @@ function showGoogleImportConfirm(pendingId, info) {
       <div style="font-weight:600;margin-bottom:8px;font-size:15px">🔵 Signed in as ${escHtml(info.email)}</div>
       <div style="font-size:12px;opacity:.8;margin-bottom:12px">Nothing's been added yet — choose what to import:</div>
       <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:8px">
-        <input type="checkbox" id="google-import-email" checked> Import this Gmail account (read + send)
+        <input type="checkbox" id="google-import-email" ${info.mail ? 'checked' : 'disabled'}> Import this Gmail account (read + send)
       </label>
       <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:8px">
         <input type="checkbox" id="google-import-calendar" ${calendarOptions ? 'checked' : 'disabled'}>
@@ -171,14 +191,14 @@ async function loadEmailAccounts() {
 async function addEmailAccount() {
   const key = document.getElementById('email-provider-select').value;
   const p = emailProviders[key] || {};
-  const label = document.getElementById('email-label').value.trim();
+  const label = document.getElementById('email-label').value.trim() || document.getElementById('email-address').value.trim();
   const email = document.getElementById('email-address').value.trim();
   // Trimmed — a stray leading/trailing space or newline from copy-pasting an
   // app password (very easy to pick up from a browser's password display) is
   // invisible in the field but makes IMAP reject otherwise-correct credentials.
   const app_password = document.getElementById('email-app-password').value.trim();
   const status = document.getElementById('email-setup-status');
-  if (!label || !email || !app_password) { status.textContent = 'Fill in label, email, and app password.'; return; }
+  if (!label || !email || !app_password) { status.textContent = 'Fill in the email address and app password.'; return; }
 
   const imap_host = key === 'custom' ? document.getElementById('email-imap-host').value.trim() : p.imap_host;
   const smtp_host = key === 'custom' ? document.getElementById('email-smtp-host').value.trim() : p.smtp_host;
