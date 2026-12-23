@@ -371,15 +371,15 @@ async function checkProject(model, name, platform, content) {
     const res = await fetch(`${API}/api/project/repair`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, app_name: name, content, errors })
+      body: JSON.stringify({ model, app_name: name, platform, content, errors, game_rules: platform === 'game' ? foundGame.rules : '' })
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     let result, written = 0;
     for await (const event of readNdjson(res)) {
       if (event.type === 'problems') { say(`Fixing ${event.problems.length} problem(s): ${event.problems.slice(0, 3).join('; ')}`); written = 0; }
+      else if (event.type === 'file') { say(`Repairing ${event.name}...`); written = 0; }
       else if (event.type === 'text') { written += event.text.length; document.getElementById('gen-btn').textContent = `Fixing... ${Math.round(written / 1000)}k`; }
       else if (event.type === 'usage') addToWeeklyTokenUsage(event.tokens);
-      else if (event.type === 'error') throw new Error(event.text);
       else if (event.type === 'checked') result = event;
     }
     if (!result) throw new Error('the check stopped early');
@@ -393,14 +393,17 @@ async function checkProject(model, name, platform, content) {
     if (platform === 'game' && result.files['index.html']) {
       say('Playing the game for a few seconds...');
       errors = await tryPage(result.files);
-      if (errors.length) {
+      for (let round = 0; errors.length && round < 2; round++) {
+        const before = { content, result, errors };
         result = await repair(errors);
-        result.fixed.forEach(file => fixed.add(file));
+        say('Playing it again...');
         errors = await tryPage(result.files);
-        result.problems = result.problems.filter(p => !errors.includes(p));
+        if (errors.length > before.errors.length) { ({ content, result, errors } = before); break; }
+        result.fixed.forEach(file => fixed.add(file));
+        result.problems = result.problems.filter(p => !before.errors.includes(p));
       }
     }
-    const left = [...new Set([...result.problems.filter(p => platform !== 'game' || p.includes(': ')), ...errors])];
+    const left = [...new Set([...result.problems, ...errors])];
     const repaired = fixed.size ? ` Repaired: ${[...fixed].join(', ')}.` : '';
     if (left.length) say(`Still to fix: ${left.slice(0, 5).join('; ')}.${repaired} Generating again or using a larger model may help.`, 'var(--danger)');
     else say(`\u2713 Checked, no problems found.${repaired}`, 'var(--accent)');

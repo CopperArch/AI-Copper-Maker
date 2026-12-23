@@ -21,6 +21,7 @@ import rea
 router = APIRouter()
 
 ROUNDS = 3
+MOST_REPAIRS = 10  # files rewritten in one go
 MOST_CODE = 36_000  # characters of code sent along with one repair request
 
 _NODE_MODULES = set("assert async_hooks buffer child_process cluster console constants crypto dgram dns domain events fs http http2 https "
@@ -29,15 +30,31 @@ _NODE_MODULES = set("assert async_hooks buffer child_process cluster console con
 _IMPORT = re.compile(r"""(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)(['"])([^'"\n]+)\1""")
 _BESIDE = re.compile(r"""path\.join\(\s*__dirname\s*,\s*(['"])([^'"\n]+\.(?:js|html))\1\s*\)""")
 _LINKED = re.compile(r"""<(?:script|link)\b[^>]*?\b(?:src|href)\s*=\s*(['"])([^'"]+\.(?:js|css|mjs))\1""", re.I)
-_LEFT_OUT = re.compile(r"^[ \t]*(?://|#|/\*|<!--|\{/\*)[^\n]*?\b(?:rest of (?:the|your)|(?:existing|remaining|previous) code|your code (?:goes )?here|implementation (?:goes )?here|to be implemented)\b[^\n]*", re.I | re.M)
+_LEFT_OUT = re.compile(r"^[ \t]*(?://|#|/\*|<!--|\{/\*)[^\n]*?\b(?:rest of (?:the|your)|(?:existing|remaining|previous) code|your code (?:goes )?here|implementation (?:goes )?here|to be implemented|add (?:any|your|more)\b[^\n]* here)\b[^\n]*", re.I | re.M)
 _SCRIPTS = (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx")
+
+
+# What every game is asked to have, and how its code shows it.
+_GAME_NEEDS = {
+    "keyboard control": r"keydown", "a loop with requestAnimationFrame": r"requestAnimationFrame",
+    "a score": r"score", "a pause key": r"paus", "a title screen and a game over screen": r"(?s)(?=.*(?:title|menu|start))(?=.*(?:game.?over|winner|wins?\b))",
+    "sound made with Web Audio": r"AudioContext", "a high score kept in localStorage": r"localStorage", "gamepad control": r"getGamepads",
+}
 
 
 class RepairRequest(BaseModel):
     model: str
+    platform: str = ""
     app_name: str
     content: str
+    game_rules: str = ""
     errors: list[str] = []  # what went wrong when the page was tried out
+
+
+def _is_path(name: str) -> bool:
+    """Whether a model meant this as a file: headings end up here as well."""
+    return not name.startswith(("/", "../", "#")) and not re.search(r"[:`*<>|?\"]", name) and (
+        "." in posixpath.basename(name) or posixpath.basename(name) in ("Dockerfile", "LICENSE", "Makefile", "Procfile"))
 
 
 def read_files(content: str) -> tuple[dict[str, str], set[str]]:
@@ -49,7 +66,7 @@ def read_files(content: str) -> tuple[dict[str, str], set[str]]:
         name = posixpath.normpath(last[0].group(1).strip().replace("\\", "/"))
         files[name] = content[last[0].end():]
         unfinished.add(name)
-    return {n: t for n, t in files.items() if not n.startswith(("/", "../")) and ":" not in n}, unfinished
+    return {n: t for n, t in files.items() if _is_path(n)}, unfinished
 
 
 def write_files(files: dict[str, str]) -> str:
@@ -88,6 +105,47 @@ def _references(files: dict[str, str]) -> list[tuple[str, str]]:
                 if wanted not in known and wanted not in _NODE_MODULES and not (wanted.startswith("@expo/") and "expo" in known):
                     problems.append((name, f"uses the package {wanted}, which package.json does not list"))
     return problems
+
+
+def _page_scripts(files: dict[str, str]) -> list[str]:
+    """Scripts that index.html loads the plain way, in which modules do not work."""
+    tags = re.findall(r"<script\b([^>]*)>", files.get("index.html", ""), re.I)
+    links = [re.search(r"""\bsrc\s*=\s*['"]([^'"]+)""", tag) for tag in tags if "module" not in tag]
+    return [name for link in links if link and (name := posixpath.normpath(link[1])) in files]
+
+
+def tidy(files: dict[str, str]) -> list[str]:
+    """Puts right what is certain, without asking the model. Returns the files changed."""
+    before = dict(files)
+    main = re.search(r'"main"\s*:\s*"(?:\./)?([^"]+)"', files.get("package.json", ""))
+    if main and "electron" in files["package.json"] and "index.html" in files and "require(" in files.get(main[1], ""):
+        # Electron's own start script is not for the page
+        files["index.html"] = re.sub(rf"""[ \t]*<script\b[^>]*\bsrc\s*=\s*['"](?:\./)?{re.escape(main[1])}['"][^>]*>\s*</script>\n?""", "", files["index.html"], flags=re.I)
+    if "nodeIntegration: true" not in "".join(files.values()):
+        for name in _page_scripts(files):
+            files[name] = re.sub(r"^(?:module\.exports\s*=\s*(?:\w+|\{[\w\s,]*\})|export\s+default\s+\w+|export\s*\{[\w\s,]*\})\s*;?[ \t]*\n?", "", files[name], flags=re.M)
+            files[name] = re.sub(r"^export\s+(?=(?:const|let|var|function|class|async)\b)", "", files[name], flags=re.M)
+    return [name for name in files if files[name] != before[name]]
+
+
+def _main_script(files: dict[str, str]) -> str:
+    return max(_page_scripts(files) or [n for n in files if n.endswith(_SCRIPTS)] or list(files), key=lambda n: len(files[n]))
+
+
+def _missing_in_game(files: dict[str, str]) -> list[str]:
+    code = "\n".join(files[name] for name in [*_page_scripts(files), "index.html"] if name in files)
+    code = re.sub(r"^\s*//.*$", "", code, flags=re.M)
+    return [what for what, sign in _GAME_NEEDS.items() if not re.search(sign, code, re.I)]
+
+
+def _game_problems(files: dict[str, str]) -> list[tuple[str, str]]:
+    scripts = _page_scripts(files)
+    if not scripts:
+        return []
+    problems = [(name, "is loaded in a plain <script> tag, where require and import do not work") for name in scripts
+                if re.search(r"^\s*import\b(?!\s*\()|\brequire\s*\(", files[name], re.M)]
+    missing = _missing_in_game(files)
+    return problems + ([(_main_script(files), "the game still has to get " + ", ".join(missing))] if missing else [])
 
 
 def _node() -> str | None:
@@ -131,36 +189,48 @@ def _syntax(files: dict[str, str]) -> list[tuple[str, str]]:
     return problems
 
 
-def find_problems(files: dict[str, str], unfinished: set[str] = frozenset()) -> list[tuple[str, str]]:
+def find_problems(files: dict[str, str], unfinished: set[str] = frozenset(), platform: str = "") -> list[tuple[str, str]]:
     problems = [(name, "stops before its end") for name in sorted(unfinished)]
-    problems += [(name, f"leaves code out: {m[0].strip()[:100]}") for name, text in files.items() if not name.endswith(".md") for m in _LEFT_OUT.finditer(text)]
-    return problems + [p for p in _syntax(files) if p[0] not in unfinished] + _references(files)
+    problems += [(name, f"leaves code out: {m[0].strip()[:100]}") for name, text in files.items() if not name.endswith((".md", "preload.js")) for m in _LEFT_OUT.finditer(text)]
+    return problems + [p for p in _syntax(files) if p[0] not in unfinished] + _references(files) \
+        + (_game_problems(files) if platform == "game" else [])
 
 
-def _repair_prompt(app_name: str, files: dict[str, str], problems: list[tuple[str, str]], errors: list[str]) -> str:
-    broken = [name for name in files if any(name == p[0] for p in problems)]
-    named = [name for name in files if any(name in e for e in errors)]
-    # an error while running can come from any script
-    order = dict.fromkeys(broken + named + ([n for n in files if n.endswith((*_SCRIPTS, ".html"))] if errors else ["package.json"]))
+def _target(files: dict[str, str], name: str, what: str) -> str:
+    """The file to write in order to solve a problem."""
+    if missing := re.match(r"uses (\S+), but there is no such file", what):
+        path = missing[1]
+        return path if posixpath.splitext(path)[1] else path + posixpath.splitext(name)[1]
+    return "package.json" if "which package.json does not list" in what else name
+
+
+def _repair_prompt(app_name: str, files: dict[str, str], target: str, problems: list[str], rules: str) -> str:
+    """Asks for one file. Small models lose the thread, and the format, when they have to write several.
+    What stays the same comes first, so that a local model need not read it again for the next file."""
     shown, size = [], 0
-    for name in order:
-        if name in files and (not shown or size + len(files[name]) <= MOST_CODE):
-            shown.append(f"=== FILE: {name} ===\n{files[name]}\n=== END FILE ===")
+    for name in sorted(files, key=lambda n: (n != target, n.endswith(".md"), len(files[n]))):
+        if name == target or size + len(files[name]) <= MOST_CODE:
+            shown.append(name)
             size += len(files[name])
-    listed = "\n".join([f"- {name}: {what}" for name, what in problems] + [f"- while running: {e}" for e in errors])
-    return f"""The project "{app_name}" does not work yet. Problems found:
-{listed}
+    code = "\n\n".join(f"{name}:\n```\n{files[name].rstrip()}\n```" for name in files if name in shown)
+    return f"""These are the files of the project "{app_name}":
 
-All its files: {", ".join(files)}
+{code}
+{rules}
+{target} has to be {"written again" if target in files else "added"}, because:
+{chr(10).join("- " + p for p in problems)}
 
-The files concerned:
-{chr(10).join(shown)}
+Write {target} from its first line to its last, with all of that solved and everything that works kept. It has to work together with the other files as they are.
+Answer with one code block that holds {target}, and nothing else: no explanation and no other files."""
 
-Fix every problem. Write out in full each file that has to change, and any file that is missing, and no others.
-Never shorten a file or leave a part out with a comment. Use this format for each:
-=== FILE: path/to/filename.ext ===
-[complete file content]
-=== END FILE ==="""
+
+def _one_file(answer: str, target: str) -> str | None:
+    """The file in the answer; None when it is cut off or not there."""
+    marked, unfinished = read_files(answer)
+    if target in marked and not unfinished:
+        return marked[target]
+    blocks = re.findall(r"^(`{3,})[^\n`]*\n(.*?)^\1[ \t]*$", answer, re.S | re.M)
+    return max((text for _, text in blocks), key=len, default=None)
 
 
 async def _ask(model: str, prompt: str):
@@ -188,18 +258,14 @@ async def _ask(model: str, prompt: str):
             yield {"type": "usage", "tokens": (data.get("prompt_eval_count") or 0) + (data.get("eval_count") or 0)}
 
 
-def _merge(files: dict, unfinished: set, answer: str) -> tuple[dict, set, list[str]]:
-    """Take over the repaired files, except those that came back worse."""
-    new, cut = read_files(answer)
-    merged, still, changed = dict(files), set(unfinished), []
-    for name, text in new.items():
-        worse = name in cut or len(_syntax({name: text})) > len(_syntax({name: files[name]}) if name in files else [])
-        if worse or text == files.get(name):
-            continue
-        merged[name] = text
-        still.discard(name)
-        changed.append(name)
-    return merged, still, changed
+def _better(files: dict[str, str], name: str, text: str | None) -> bool:
+    """Whether to take over a repaired file. One much shorter is an excerpt,
+    unless it gives a game more of what it needs."""
+    if not text or not text.strip() or text == files.get(name):
+        return False
+    old = files.get(name, "")
+    whole = len(text) > len(old) / 2 or len(old) < 1000 or len(_missing_in_game({**files, name: text})) < len(_missing_in_game(files))
+    return whole and len(_syntax({name: text})) <= (len(_syntax({name: old})) if old else 0)
 
 
 @router.post("/api/project/repair")
@@ -208,29 +274,50 @@ async def repair_project(req: RepairRequest):
     Ends with a `checked` event: the files, and the problems that are left."""
     async def stream():
         files, unfinished = read_files(req.content)
-        errors, fixed = list(req.errors), []
-        problems = await asyncio.to_thread(find_problems, files, unfinished) if files else []
+        fixed = set(tidy(files))
+        errors, asked, failure = list(req.errors), 0, []
+        rules = f"\nHow the original is played:\n{req.game_rules}\n" if req.game_rules else ""
+
+        async def check():
+            return await asyncio.to_thread(find_problems, files, unfinished, req.platform) if files else []
+        problems = await check()
         for _ in range(ROUNDS):
-            if not problems and not errors:
+            work: dict[str, list[str]] = {}
+            for name, what in problems:
+                work.setdefault(_target(files, name, what), []).append(f"{name} {what}")
+            for error in errors if files else []:
+                named = next((n for n in files if n in error), None) or _main_script(files)
+                work.setdefault(named, []).append(f"while running: {error}")
+            if not work:
                 break
             yield {"type": "problems", "problems": [f"{name}: {what}" for name, what in problems] + errors}
-            answer = ""
-            async for event in _ask(req.model, _repair_prompt(req.app_name, files, problems, errors)):
-                if event["type"] == "error":
-                    yield event
+            changed = False
+            for target, reasons in work.items():
+                if asked == MOST_REPAIRS or failure:
                     break
-                answer += event.get("text", "")
-                yield event
-            files, unfinished, changed = await asyncio.to_thread(_merge, files, unfinished, answer)
-            if not changed:
+                asked += 1
+                answer = ""
+                yield {"type": "file", "name": target}
+                async for event in _ask(req.model, _repair_prompt(req.app_name, files, target, reasons, rules)):
+                    if event["type"] == "error":
+                        failure = [("The model", event["text"])]
+                        break
+                    yield event
+                    answer += event.get("text", "")
+                text = _one_file(answer, target)
+                if await asyncio.to_thread(_better, files, target, text):
+                    files[target] = text
+                    unfinished.discard(target)
+                    fixed |= {target, *tidy(files)}
+                    changed = True
+            if not changed or failure:
                 break
-            fixed += changed
             errors = []  # only trying the page again can tell
-            problems = await asyncio.to_thread(find_problems, files, unfinished)
+            problems = await check()
         if not files:
             problems = [("The answer", "no files in it")]
         yield {"type": "checked", "content": write_files(files) if fixed else req.content, "files": files,
-               "fixed": sorted(set(fixed)), "problems": [f"{name}: {what}" for name, what in problems] + errors}
+               "fixed": sorted(fixed), "problems": [f"{name}: {what}" for name, what in failure + problems] + errors}
 
     async def body():
         async for event in stream():

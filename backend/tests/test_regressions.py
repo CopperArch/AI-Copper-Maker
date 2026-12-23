@@ -646,6 +646,9 @@ require('left-pad');
 
         async def answer(model, messages, timeout=600):
             asked.append(messages[-1]["content"])
+            if not answers:
+                yield b'{"error": "out of memory"}'
+                return
             line = json.dumps({"message": {"content": answers.pop(0)}, "done": True}).encode() + b"\n"
             yield line[:7]  # as a real stream does, stop anywhere
             yield line[7:]
@@ -663,11 +666,30 @@ require('left-pad');
 
     def test_only_broken_files_are_sent_and_replaced(self):
         content = self.GAME.replace("require('left-pad');\n", "") + "=== FILE: game.js ===\nlet a = 1;\n=== END FILE ===\n"
-        result, asked = self.repair(content, ["=== FILE: sound.js ===\nlet s = 2;\n=== END FILE ===\n=== FILE: ../../evil.js ===\nx\n=== END FILE ==="])
+        result, asked = self.repair(content, ["Here it is:\n\n### sound.js\n```js\nlet s = 2;\n```\nThis adds it."])
         self.assertEqual((result["fixed"], result["problems"]), (["sound.js"], []))
-        self.assertNotIn("let a = 1;", asked[0])
+        self.assertIn("sound.js has to be added", asked[0])
         self.assertEqual(set(result["files"]), {"package.json", "main.js", "index.html", "game.js", "sound.js"})
         self.assertEqual(project_check.read_files(result["content"])[0], result["files"])
+
+    def test_answers_that_are_not_the_file_are_not_taken(self):
+        old = {"game.js": "let a = 1;\n" * 200}
+        self.assertIsNone(project_check._one_file("### Update `game.js`\nUse import instead.\n```js\nlet a", "game.js"))
+        self.assertFalse(project_check._better(old, "game.js", "let a = 2;\n"))
+        self.assertTrue(project_check._better(old, "game.js", old["game.js"] + "let b;\n"))
+        page = {**old, "index.html": '<script src="game.js"></script>'}
+        self.assertTrue(project_check._better(page, "game.js", "addEventListener('keydown', () => { paused = 1; });\n"))
+        names = project_check.read_files("".join(f"=== FILE: {n} ===\nx\n=== END FILE ===\n" for n in ("### Update `a.js`", "Settings for it", "../e.js", "C:/e.js", "src/a b.js")))[0]
+        self.assertEqual(list(names), ["src/a b.js"])
+
+    def test_module_code_is_taken_out_of_plain_page_scripts(self):
+        files = {"package.json": '{"main": "main.js", "devDependencies": {"electron": "latest"}}', "main.js": "const { app } = require('electron');\n",
+                 "index.html": '<script src="config.js"></script>\n<script src="main.js"></script>\n', "config.js": "export const a = 1;\nmodule.exports = a;\nexport { a };\n",
+                 "tool.js": "module.exports = 1;\n"}
+        self.assertEqual(sorted(project_check.tidy(files)), ["config.js", "index.html"])
+        self.assertEqual((files["config.js"], files["index.html"]), ("const a = 1;\n", '<script src="config.js"></script>\n'))
+        self.assertIn("requestAnimationFrame", str(project_check.find_problems(files, platform="game")))
+        self.assertNotIn("requestAnimationFrame", str(project_check.find_problems(files)))
 
     def test_code_fences_around_a_file_are_not_part_of_it(self):
         for text, expected in {"```js\nlet a = 1;\n```\n": "let a = 1;\n", "# Read\n```sh\nnpm start\n```\n": "# Read\n```sh\nnpm start\n```\n",
@@ -675,6 +697,12 @@ require('left-pad');
             with self.subTest(text):
                 files, _ = project_check.read_files(f"=== FILE: a.js ===\n{text}=== END FILE ===")
                 self.assertEqual(files["a.js"], expected)
+
+    def test_repairs_made_before_the_model_fails_are_kept(self):
+        content = self.GAME + "=== FILE: game.js ===\nlet = 1;\n=== END FILE ===\n"
+        result, asked = self.repair(content, ["```json\n{\"main\": \"main.js\", \"devDependencies\": {\"electron\": \"latest\", \"left-pad\": \"1.3.0\"}}\n```"])
+        self.assertIn("out of memory", " ".join(result["problems"]))
+        self.assertEqual(len(asked), 2)
 
     def test_a_good_project_is_left_alone(self):
         content = "=== FILE: a.json ===\n{}\n=== END FILE ==="
