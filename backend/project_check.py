@@ -121,11 +121,13 @@ def tidy(files: dict[str, str]) -> list[str]:
     if main and "electron" in files["package.json"] and "index.html" in files and "require(" in files.get(main[1], ""):
         # Electron's own start script is not for the page
         files["index.html"] = re.sub(rf"""[ \t]*<script\b[^>]*\bsrc\s*=\s*['"](?:\./)?{re.escape(main[1])}['"][^>]*>\s*</script>\n?""", "", files["index.html"], flags=re.I)
+    if main and "preload.js" not in files and re.search(r"""['"](?:\./)?preload\.js['"]""", files.get(main[1], "")):
+        files["preload.js"] = "// The page needs nothing from Electron.\n"
     if "nodeIntegration: true" not in "".join(files.values()):
         for name in _page_scripts(files):
             files[name] = re.sub(r"^(?:module\.exports\s*=\s*(?:\w+|\{[\w\s,]*\})|export\s+default\s+\w+|export\s*\{[\w\s,]*\})\s*;?[ \t]*\n?", "", files[name], flags=re.M)
             files[name] = re.sub(r"^export\s+(?=(?:const|let|var|function|class|async)\b)", "", files[name], flags=re.M)
-    return [name for name in files if files[name] != before[name]]
+    return [name for name in files if files[name] != before.get(name)]
 
 
 def _main_script(files: dict[str, str]) -> str:
@@ -310,6 +312,7 @@ async def repair_project(req: RepairRequest):
                     unfinished.discard(target)
                     fixed |= {target, *tidy(files)}
                     changed = True
+                    yield {"type": "saved", "content": write_files(files)}
             if not changed or failure:
                 break
             errors = []  # only trying the page again can tell
