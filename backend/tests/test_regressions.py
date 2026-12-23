@@ -1069,14 +1069,17 @@ require('left-pad');
         names = project_check.read_files("".join(f"=== FILE: {n} ===\nx\n=== END FILE ===\n" for n in ("### Update `a.js`", "Settings for it", "../e.js", "C:/e.js", "src/a b.js")))[0]
         self.assertEqual(list(names), ["src/a b.js"])
 
-    def test_scripts_that_declare_the_same_name_are_found(self):
-        files = {"index.html": '<script src="a.js"></script>\n<script>\n    let state = 1;\n    function f() {\n      let inner = 1;\n    }\n</script>\n<script src="b.js"></script>',
-                 "a.js": "const size = 1;\nvar shared = 1;\n", "b.js": "const state = 2;\nlet size = 2;\nvar shared = 2;\nlet inner = 1;\n"}
-        found = dict(project_check._clashes(files))
-        self.assertEqual(sorted(found), ["b.js", "index.html"])
-        self.assertIn("declares state, just like b.js", found["index.html"])
-        self.assertIn("declares size again, which a.js", found["b.js"])
-        self.assertEqual(project_check._clashes({**files, "b.js": "function other() {}\n"}), [])
+    def test_scripts_that_declare_the_same_name_get_their_own(self):
+        page = '<script src="a.js"></script>\n<script>\n    let state = 1;\n    function f() {\n      let inner = 1;\n    }\n</script>\n<script src="b.js"></script>'
+        files = {"index.html": page, "a.js": "const size = 1;\nvar shared = 1;\n",
+                 "b.js": "const state = 2;\nlet size = 2;\nvar shared = 2;\nlet inner = {state: 'state', ...state};\nstate + this.state + stateful + size;\n"}
+        self.assertEqual(project_check.tidy(files), ["b.js"])
+        self.assertEqual(files["b.js"], "const state2 = 2;\nlet size2 = 2;\nvar shared = 2;\nlet inner = {state: 'state', ...state2};\nstate2 + this.state + stateful + size2;\n")
+        self.assertEqual(files["index.html"], page)
+        files = {"index.html": '<script src="a.js"></script><script>\n  let size = 1;\n  size++;\n</script>', "a.js": "class size {}\n"}
+        self.assertEqual(project_check.tidy(files), ["index.html"])
+        self.assertIn("let size2 = 1;\n  size2++;", files["index.html"])
+        self.assertEqual(project_check.tidy(files), [])
 
     def test_a_game_gets_a_name_of_its_own(self):
         rules = "The game is set in Vice City, in the state of Leonida."

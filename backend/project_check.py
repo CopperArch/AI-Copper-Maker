@@ -127,6 +127,7 @@ def tidy(files: dict[str, str]) -> list[str]:
         for name in _page_scripts(files):
             files[name] = re.sub(r"^(?:module\.exports\s*=\s*(?:\w+|\{[\w\s,]*\})|export\s+default\s+\w+|export\s*\{[\w\s,]*\})\s*;?[ \t]*\n?", "", files[name], flags=re.M)
             files[name] = re.sub(r"^export\s+(?=(?:const|let|var|function|class|async)\b)", "", files[name], flags=re.M)
+    _separate(files)
     return [name for name in files if files[name] != before.get(name)]
 
 
@@ -140,23 +141,33 @@ def _missing_in_game(files: dict[str, str]) -> list[str]:
     return [what for what, sign in _GAME_NEEDS.items() if not re.search(sign, code, re.I)]
 
 
-def _clashes(files: dict[str, str]) -> list[tuple[str, str]]:
-    """Names that two scripts of the page both declare, which stops the second one from running."""
-    scripts = []
-    for tag, code in re.findall(r"<script\b([^>]*)>(.*?)</script>", files.get("index.html", ""), re.I | re.S):
-        link = re.search(r"""\bsrc\s*=\s*['"]([^'"]+)""", tag)
-        if "module" not in tag:
-            name = posixpath.normpath(link[1]) if link else "index.html"
-            scripts.append((name, files.get(name, "") if link else textwrap.dedent(code)))
-    seen, clashes = {}, {}
-    for name, code in scripts:
-        for kind, what in re.findall(r"^(const|let|class|var|(?:async )?function)\s+([\w$]+)", code, re.M):
+def _separate(files: dict[str, str]) -> None:
+    """Renames what two scripts of the page both declare in the second one, which
+    would not run at all otherwise. Models asked to do it send the same code back."""
+    seen = {}
+
+    def own_names(name: str, code: str) -> str:
+        for kind, what in re.findall(r"^(const|let|class|var|(?:async )?function)\s+([\w$]+)", textwrap.dedent(code), re.M):
             other, before = seen.setdefault(what, (name, kind))
             if other != name and {kind, before} & {"const", "let", "class"}:
-                clashes.setdefault((name, other), []).append(what)
-    return [("index.html", f"has code of its own that declares {', '.join(names)}, just like {({*pair} - {'index.html'}).pop()}: leave that code out of index.html")
-            if "index.html" in pair else (pair[0], f"declares {', '.join(names)} again, which {pair[1]} already does on the same page: use those instead")
-            for pair, names in clashes.items()]
+                number = next(n for n in range(2, 99) if f"{what}{n}" not in code and f"{what}{n}" not in seen)
+                # neither a property, a key nor text
+                code = re.sub(rf"""(?:(?<=\.\.\.)|(?<![\w$.'"`-])){re.escape(what)}(?![\w$'"`-]|\s*:)""", f"{what}{number}", code)
+                seen[f"{what}{number}"] = (name, kind)
+        return code
+
+    def script(tag: re.Match) -> str:
+        link = re.search(r"""\bsrc\s*=\s*['"]([^'"]+)""", tag[1])
+        if "module" in tag[1]:
+            return tag[0]
+        if not link:
+            return f"<script{tag[1]}>{own_names(f'index.html {tag.start()}', tag[2])}</script>"
+        name = posixpath.normpath(link[1])
+        if name in files:
+            files[name] = own_names(name, files[name])
+        return tag[0]
+    if "index.html" in files:
+        files["index.html"] = re.sub(r"<script\b([^>]*)>(.*?)</script>", script, files["index.html"], flags=re.I | re.S)
 
 
 def _pattern(phrase: str) -> re.Pattern:
@@ -204,7 +215,6 @@ def _game_problems(files: dict[str, str]) -> list[tuple[str, str]]:
     problems = [(name, "is loaded in a plain <script> tag, where require and import do not work") for name in scripts
                 if re.search(r"^\s*import\b(?!\s*\()|\brequire\s*\(", files[name], re.M)]
     missing = _missing_in_game(files)
-    problems += _clashes(files)
     return problems + ([(_main_script(files), "the game still has to get " + ", ".join(missing))] if missing else [])
 
 
@@ -324,8 +334,7 @@ def _better(files: dict[str, str], name: str, text: str | None) -> bool:
     if not text or not text.strip() or text == files.get(name):
         return False
     old = files.get(name, "")
-    whole = len(text) > len(old) / 2 or len(old) < 1000 or len(_clashes({**files, name: text})) < len(_clashes(files)) \
-        or len(_missing_in_game({**files, name: text})) < len(_missing_in_game(files))
+    whole = len(text) > len(old) / 2 or len(old) < 1000 or len(_missing_in_game({**files, name: text})) < len(_missing_in_game(files))
     return whole and len(_syntax({name: text})) <= (len(_syntax({name: old})) if old else 0)
 
 
