@@ -174,5 +174,6 @@ User's "question got no answer" incident (session 1791099712360, `airllm/Qwen/Qw
 
 - `backend/main.py` (10,400 lines) split into one module per area; same 150 routes plus `POST /api/agent/undo|redo`. The page is split into `frontend/js`, `css` and bundled libraries.
 - Agent: `/undo`, `/redo` (`file_history.py`; `write_file`/`edit_file` only, shell commands are not covered), `/plan` (read-only tools), project instructions from the nearest AGENTS.md/CLAUDE.md.
-- Launchers: `OLLAMA_KEEP_ALIVE` was 0 (model reloaded for every message), now Ollama's 5m unless set. Docker image builds on arm64; compose uses `.` and `${HOME}`. PowerShell scripts need their UTF-8 mark: Windows PowerShell 5.1 misreads them without it.
+- Ollama memory (`ollama_model.py`): the model selected in the page is loaded at once and kept (`keep_alive: -1`) until another is selected or the app closes. Every `/api/chat` body must come from `ollama_model.chat_request`: Ollama reloads a model whenever `num_ctx` differs between requests.
+- Python 3.11 is the oldest supported version (no backslash inside an f-string expression). Docker image builds on arm64; compose uses `.` and `${HOME}`. PowerShell scripts need their UTF-8 mark: Windows PowerShell 5.1 misreads them without it.
 - `.github/workflows/test.yml` runs the suite and starts the server on Linux and Windows, x86-64 and arm64, and builds the Docker image and the Windows installer. pytest is not in the image; CI installs it.

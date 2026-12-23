@@ -464,6 +464,7 @@ function useCloudModel(name) {
   }
   sel.value = name;
   localStorage.setItem('selectedModel', name);
+  keepModelLoaded(name);
   switchTab('chat');
 }
 
@@ -717,6 +718,7 @@ function useModel(name, provider = 'ollama') {
   if (match) {
     sel.value = match;
     localStorage.setItem('selectedModel', match);
+    keepModelLoaded(match);
     switchTab('chat');
   }
 }
@@ -967,6 +969,7 @@ function switchToSuggestedModel() {
   if (match) {
     sel.value = match;
     localStorage.setItem('selectedModel', match);
+    keepModelLoaded(match);
     checkModelFit(match);
   }
 }

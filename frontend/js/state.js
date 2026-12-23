@@ -81,6 +81,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   setInterval(checkForUpdate, 30 * 60 * 1000);
   document.getElementById('model-select').addEventListener('change', e => {
     localStorage.setItem('selectedModel', e.target.value);
+    keepModelLoaded(e.target.value);
     checkModelFit(e.target.value);
     checkModelUpdates(e.target.value);
     const v = e.target.value;

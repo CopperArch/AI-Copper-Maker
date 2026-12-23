@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 import agent
 import core
+import ollama_model
 from http_util import http_client, iter_lines, normalize_usage, raise_for_stream
 from storage import atomic_write, read_json
 
@@ -1180,7 +1181,7 @@ async def _llm_complete(model: str, messages: list, timeout: int = 120) -> str:
             choices = r.json().get("choices") or [{}]
             return (choices[0].get("message") or {}).get("content", "")
     async with http_client(timeout=timeout) as client:
-        r = await client.post(f"{core.OLLAMA}/api/chat", json={"model": model, "messages": messages, "stream": False})
+        r = await client.post(f"{core.OLLAMA}/api/chat", json=ollama_model.chat_request(model, messages, stream=False))
         r.raise_for_status()
         return r.json().get("message", {}).get("content", "")
 
@@ -1229,7 +1230,7 @@ async def _stream_chat_ndjson(model: str, messages: list, timeout: int = 600):
     try:
         async with http_client(timeout=timeout) as client:
             async with client.stream("POST", f"{core.OLLAMA}/api/chat",
-                                      json={"model": model, "messages": messages, "stream": True}) as r:
+                                      json=ollama_model.chat_request(model, messages, stream=True)) as r:
                 async for chunk in r.aiter_bytes():
                     yield chunk
     except Exception as e:

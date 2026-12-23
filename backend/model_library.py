@@ -17,6 +17,7 @@ import cloud
 import code_runner
 import core
 import lsp
+import ollama_model
 from http_util import http_client, iter_lines, PROBE_TIMEOUT, raise_for_stream
 from procs import kill_tree, spawn
 
@@ -655,6 +656,22 @@ async def delete_model(model_name: str, provider: str = "ollama"):
         if r.status_code == 200:
             _invalidate_rankings_cache()
         return {"success": r.status_code == 200}
+
+
+class SelectRequest(BaseModel):
+    model: str
+
+@router.post("/api/models/select")
+async def select_model(req: SelectRequest):
+    """The model picked in the page: loaded now, and kept until another is picked."""
+    error = await ollama_model.select(req.model)
+    return {"ok": not error, "error": error}
+
+@router.post("/api/models/release")
+async def release_model():
+    """Free the selected model's memory, for a launcher about to stop the app."""
+    await ollama_model.release()
+    return {"ok": True}
 
 
 class ApiKeyRequest(BaseModel):

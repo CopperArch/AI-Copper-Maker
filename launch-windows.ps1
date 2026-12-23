@@ -32,8 +32,6 @@ $Port = 8081
 
 $env:OLLAMA_MAX_LOADED_MODELS = "1"
 $env:OLLAMA_NUM_PARALLEL = "1"
-# Ollama's own default. At 0 the model is loaded again for every message.
-if (-not $env:OLLAMA_KEEP_ALIVE) { $env:OLLAMA_KEEP_ALIVE = "5m" }
 
 # Start Ollama if it isn't already running.
 $ollamaProc = Get-Process ollama -ErrorAction SilentlyContinue
@@ -96,6 +94,8 @@ try {
     Wait-Process -Id $backendProc.Id
 } finally {
     if (-not $backendProc.HasExited) {
+        # Stop-Process gives the backend no chance to free the selected model's memory itself.
+        try { Invoke-RestMethod "http://127.0.0.1:$Port/api/models/release" -Method Post -TimeoutSec 6 | Out-Null } catch { }
         Stop-Process -Id $backendProc.Id -Force -ErrorAction SilentlyContinue
     }
     Write-Host "Stopped."

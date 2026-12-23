@@ -17,7 +17,7 @@ Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) — free to u
 - **`/undo` and `/redo`** — take back everything the agent wrote or edited for your last request, or put it back. Files you changed since are left alone. Changes made by shell commands are not covered.
 - **`/plan`** — the agent looks around and proposes a plan, but cannot change anything until you turn plan mode off.
 - **Project instructions** — an `AGENTS.md` or `CLAUDE.md` in your project is read by the agent automatically.
-- **Faster** — the server starts in under half the time, and the model stays loaded between messages instead of being loaded again for each one.
+- **Faster** — the server starts in under half the time, and the Ollama model you select stays loaded until you select another one or close the app, instead of being loaded again between messages.
 - **ARM64** — runs on ARM64 Linux and Windows as well as x86-64, Docker image included.
 - **Fixes** — lost chat messages, broken streaming, code runs that never timed out, and installer faults.
 

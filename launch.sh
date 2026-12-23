@@ -30,8 +30,6 @@ fi
 [[ "$SAFE_MODE" == "1" ]] && export OLLAMA_NUM_GPU=0
 export OLLAMA_MAX_LOADED_MODELS=1
 export OLLAMA_NUM_PARALLEL=1
-# Ollama's own default. At 0 the model is loaded again for every message.
-export OLLAMA_KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-5m}"
 
 # If Ollama is already running, only restart it when we need CPU-only mode
 # and it isn't currently in that mode — otherwise leave a working instance alone.

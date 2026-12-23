@@ -253,11 +253,26 @@ async function loadModels() {
         ].join('')
       : '<option value="">No models installed</option>';
     if (keep && allModels.includes(keep)) sel.value = keep;
+    keepModelLoaded(sel.value);
     renderModelsTab();
     checkModelFit(sel.value);
     checkModelUpdates(sel.value);
   } catch {}
   loadModelContextLengths();
+}
+
+// ── Keep the selected model in memory ─────────────────────────────────────────
+
+let keptModel = null; // the choice the server was last told about
+
+// Loads the model now and keeps it loaded until another one is selected.
+function keepModelLoaded(model) {
+  if (!model || model === keptModel) return;
+  keptModel = model;
+  fetch(`${API}/api/models/select`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model })
+  }).then(r => { if (!r.ok) keptModel = null; }).catch(() => { keptModel = null; }); // the next status check tries again
 }
 
 // ── Local model update checks (registry digest vs installed build) ────────────

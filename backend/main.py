@@ -20,6 +20,7 @@ import image_api
 import lsp
 import mail
 import model_library
+import ollama_model
 import project_run
 import projects
 import routines
@@ -62,6 +63,7 @@ async def lifespan(app: FastAPI):
     await skills._register_builtin_skills()
     yield
     routines.scheduler.shutdown(wait=False)
+    await ollama_model.release()
     # A "Run Code" dev server (npx expo start / flutter run) is deliberately
     # left running in the background after its request ends — kill any that
     # are still alive rather than leaking them past this process's lifetime.

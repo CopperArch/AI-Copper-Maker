@@ -26,6 +26,7 @@ import lsp
 import mail
 import main
 import model_library
+import ollama_model
 import routines
 import skills
 import subprocess
@@ -505,6 +506,85 @@ class CalendarTests(unittest.TestCase):
     def test_an_event_never_ends_before_it_starts(self):
         start, end = calendars._event_times({"start": "2026-05-01T10:00", "end": "2026-05-01T09:00"})
         self.assertEqual(start, end)
+
+
+class SelectedModelTests(TempDbCase):
+    """The model picked in the app stays in Ollama's memory until another is picked."""
+
+    def setUp(self):
+        super().setUp()
+        self.requests = requests = []
+
+        class Ollama(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                requests.append((self.path, body))
+                data = json.dumps({"message": {"content": "hi"}, "done": True}).encode() + b"\n"
+                self.send_response(200)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Ollama)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        for name, value in (("OLLAMA", f"http://127.0.0.1:{server.server_port}"), ("CONFIG_FILE", self.dir / "config.json"),
+                            ("CONFIG_BACKUP_FILE", self.dir / "config.json.bak")):
+            patcher = patch.object(core, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def pick(self, model):
+        self.requests.clear()
+        self.assertEqual(self.client.post("/api/models/select", json={"model": model}).json(), {"ok": True, "error": ""})
+        return [(body["model"], body["keep_alive"]) for _, body in self.requests]
+
+    def test_picking_a_model_loads_it_and_frees_the_one_before(self):
+        self.assertEqual(self.pick("a:1b"), [("a:1b", -1)])
+        self.assertEqual(self.pick("b:1b"), [("a:1b", 0), ("b:1b", -1)])
+        self.assertEqual(self.pick("b:1b"), [("b:1b", -1)])
+        self.assertEqual(self.pick("openrouter/x"), [("b:1b", 0)])
+
+    def test_picking_keeps_the_other_settings(self):
+        core.write_config({"save_dir": "x"})
+        self.pick("a:1b")
+        self.assertEqual(core.load_config(), {"save_dir": "x", "selected_model": "a:1b"})
+
+    def test_quick_changes_leave_only_the_last_one_loaded(self):
+        async def change():
+            await asyncio.gather(*(ollama_model.select(m) for m in ("a:1b", "b:1b", "c:1b", "a:1b", "b:1b")))
+        asyncio.run(change())
+        state = {body["model"]: body["keep_alive"] for _, body in self.requests}
+        self.assertEqual([m for m, keep in state.items() if keep == -1], ["b:1b"])
+
+    def test_every_kind_of_request_keeps_it_loaded_with_one_window_size(self):
+        async def use(model):
+            messages = [{"role": "user", "content": "x"}]
+            await cloud._llm_complete(model, messages)
+            await collect(cloud._stream_chat_ndjson(model, messages))
+            await collect(agent._agent_turns(model, messages, max_turns=1))
+
+        self.pick("a:1b")
+        asyncio.run(use("a:1b"))
+        chats = [body for path, body in self.requests if path == "/api/chat"]
+        self.assertGreaterEqual(len(chats), 3)
+        loads = [body for path, body in self.requests if path != "/api/show"]
+        self.assertEqual({body["keep_alive"] for body in loads}, {-1})
+        self.assertEqual({body["options"]["num_ctx"] for body in loads}, {ollama_model.NUM_CTX})
+        self.requests.clear()
+        asyncio.run(use("other:1b"))
+        self.assertFalse([body for _, body in self.requests if "keep_alive" in body])
+
+    def test_closing_the_app_frees_the_memory_but_remembers_the_choice(self):
+        self.pick("a:1b")
+        self.requests.clear()
+        asyncio.run(ollama_model.release())
+        self.assertEqual([(body["model"], body["keep_alive"]) for _, body in self.requests], [("a:1b", 0)])
+        self.assertEqual(ollama_model.selected(), "a:1b")
 
 
 class AgentFileTests(TempDbCase):

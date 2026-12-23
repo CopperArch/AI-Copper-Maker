@@ -18,6 +18,7 @@ import db
 import file_history
 import files_api
 import lsp
+import ollama_model
 import skills
 from http_util import http_client, iter_lines, normalize_usage, PROBE_TIMEOUT, raise_for_stream
 
@@ -351,6 +352,8 @@ def _agent_tool_instructions(plan: bool = False) -> str:
     tool_list = "\n".join(lines)
     app_hint = (" plus /app (the container bind-mount carrying this project's code — "
                 "reach the repo with /app/... paths like /app/backend/main.py)") if Path("/app").is_dir() else ""
+    wine_hint = ("- This machine can run Windows .exe files via Wine/Proton — check_command for `wine`, and also look for Steam Proton installs (e.g. under ~/.local/share/Steam/steamapps/common/Proton* and ~/.local/share/Steam/compatibilitytools.d/) or Lutris (`lutris`), which are the ways to run a Windows executable here. If someone asks you to \"install\"/\"run\" a Windows program on this machine, that's your path — not `dotnet build`/MSBuild, which only work for source that's actually buildable on Linux."
+                 if core.HOST_ENV["system"] == "Linux" else "")
     return f"""You have tools available. These are the ONLY real tools — never invent a tool name, and always use the exact argument names shown here (don't guess or rename them):
 {tool_list}
 
@@ -374,7 +377,7 @@ You are expected to actually DO the task with these tools — write the file, ru
 You may install whatever software the task needs (package-manager installs, `ollama pull`, `flatpak install`, `git clone` + build, `npm install`/`pip install`, anything else) without asking permission first — the user has already directed full autonomy. Just say what you're installing as you go, and respect the platform caveats below (e.g. the atomic-distro reboot notes — those are physics, not restrictions).
 
 Before attempting to build or run something, check whether the tools it needs actually exist here — use check_command (e.g. is `dotnet`, `npm`, `cargo`, `wine` installed?) rather than assuming and finding out only when the build fails. Use run_command to actually execute installs/builds/tests (`npm install`, `pip install -r requirements.txt`, `git clone ...`, `cargo build`, `make`, package-manager installs, etc.) instead of just telling the user what command they should run themselves. If a build/run approach genuinely can't work on this machine (wrong OS/platform, a required toolchain is missing and can't sensibly be installed), don't just repeat the same doomed steps or narrate a plan you can't execute — say clearly why it won't work, and then actively look for a way that does. Use web_search if you're not sure how to get something done, what the right command/approach is, or where to get a file.
-{"- This machine can run Windows .exe files via Wine/Proton — check_command for `wine`, and also look for Steam Proton installs (e.g. under ~/.local/share/Steam/steamapps/common/Proton* and ~/.local/share/Steam/compatibilitytools.d/) or Lutris (`lutris`), which are the ways to run a Windows executable here. If someone asks you to \"install\"/\"run\" a Windows program on this machine, that's your path — not `dotnet build`/MSBuild, which only work for source that's actually buildable on Linux." if core.HOST_ENV["system"] == "Linux" else ""}
+{wine_hint}
 
 {_install_and_elevation_guidance()}
 {_core_lessons_text()}
@@ -788,7 +791,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
                 # default temperature (~0.8) the same prompt flip-flops
                 # between emitting the ```tool fence and politely
                 # acknowledging readiness (confirmed live against both local
-                # models), so the agent loop runs cool. num_ctx is explicit
+                # models), so the agent loop runs cool. The window is explicit
                 # too — the tool instruction sheet alone is ~4-5k tokens, and
                 # Ollama's default window for some models is small enough to
                 # silently clip it, which reads to the model as "I have no
@@ -801,8 +804,7 @@ async def _agent_turns(model: str, conv: list, max_turns: int = 50, system: str 
                 async with http_client(timeout=600) as client:
                     async with client.stream(
                         "POST", f"{core.OLLAMA}/api/chat",
-                        json={"model": model, "messages": messages, "stream": True,
-                               "options": {"temperature": 0.2, "num_ctx": 16384}}
+                        json=ollama_model.chat_request(model, messages, stream=True, temperature=0.2)
                     ) as r:
                         await raise_for_stream(r)
                         async for line in iter_lines(r):
