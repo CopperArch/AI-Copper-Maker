@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds LLM-Coder-Setup.exe from the current working tree.
+# Builds AI-Copper-Maker-Setup.exe from the current working tree.
 #
 # Stages exactly the files `git ls-files` tracks (so none of the gitignored
 # personal data — config.json, conversations.json, account credentials,
@@ -32,11 +32,13 @@ for f in install-windows.ps1 install-windows.bat launch-windows.ps1 launch-windo
     cp "$REPO_DIR/$f" "$STAGE_DIR/$f"
 done
 
-APP_VERSION="$(grep -oP '(?<=APP_VERSION = ")[^"]+' "$REPO_DIR/backend/main.py" || echo "1.1.0")"
+# The README's title holds the version.
+APP_VERSION="$(sed -nE '1s/.*REV ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' "$REPO_DIR/README.md")"
+[[ -n "$APP_VERSION" ]] || { echo "ERROR: no version like REV 1.2.3 in the first line of README.md" >&2; exit 1; }
 echo "Building installer for version $APP_VERSION..."
 
 mkdir -p "$SCRIPT_DIR/dist"
 makensis -DSTAGE_DIR="$STAGE_DIR" -DAPP_VERSION="$APP_VERSION" "$SCRIPT_DIR/installer.nsi"
 
 echo ""
-echo "Built: $SCRIPT_DIR/dist/LLM-Coder-Setup.exe"
+echo "Built: $SCRIPT_DIR/dist/AI-Copper-Maker-Setup.exe"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -12,12 +13,10 @@ logger = logging.getLogger(__name__)
 DEFAULT_BACKEND_CONFIG: dict[str, Any] = {
     "backend": "auto",
     "airllm": {
-        "base_url": "http://localhost:8082",
+        "base_url": "http://127.0.0.1:8082",
     },
     "ktransformers": {
-        "base_url": "http://localhost:8083",
-        "force_install": False,
-        "unattended_install": False,
+        "base_url": "http://127.0.0.1:8083",
     },
 }
 
@@ -42,7 +41,7 @@ def load_backend_config() -> dict[str, Any]:
     # config.json holds the WHOLE app config (save_dir, lsp, cloud_budget,
     # ...) — read the top-level keys only, never assume the file is ours.
     try:
-        with open(BACKEND_CONFIG_PATH, "r") as f:
+        with open(BACKEND_CONFIG_PATH, "r", encoding="utf-8") as f:
             user_config = json.load(f)
         if not isinstance(user_config, dict):
             raise ValueError("top-level JSON must be an object")
@@ -54,7 +53,7 @@ def load_backend_config() -> dict[str, Any]:
         user_config = {}
 
     # Start with defaults
-    config = dict(DEFAULT_BACKEND_CONFIG)
+    config = copy.deepcopy(DEFAULT_BACKEND_CONFIG)
 
     # Merge user config on top
     user_backend = user_config.get("backend")
@@ -87,7 +86,7 @@ def save_backend_config(config: dict[str, Any]) -> None:
         Backend configuration (any subset of backend/airllm/ktransformers).
     """
     try:
-        with open(BACKEND_CONFIG_PATH, "r") as f:
+        with open(BACKEND_CONFIG_PATH, "r", encoding="utf-8") as f:
             existing = json.load(f)
         if not isinstance(existing, dict):
             existing = {}
@@ -104,14 +103,14 @@ def save_backend_config(config: dict[str, Any]) -> None:
         payload = json.dumps(existing, indent=2)
         if os.path.exists(BACKEND_CONFIG_PATH):
             try:
-                with open(BACKEND_CONFIG_PATH, "r") as f:
+                with open(BACKEND_CONFIG_PATH, "r", encoding="utf-8") as f:
                     current = f.read()
                 json.loads(current)
-                with open(backup_path, "w") as f:
+                with open(backup_path, "w", encoding="utf-8") as f:
                     f.write(current)
             except (json.JSONDecodeError, ValueError, OSError):
                 pass
-        with open(tmp_path, "w") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(payload)
         os.replace(tmp_path, BACKEND_CONFIG_PATH)
         logger.info("Backend configuration saved to %s", BACKEND_CONFIG_PATH)
@@ -152,7 +151,7 @@ def get_airllm_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
     """
     if config is None:
         config = load_backend_config()
-    return config.get("airllm", {"base_url": "http://localhost:8082"})
+    return config.get("airllm", {"base_url": "http://127.0.0.1:8082"})
 
 
 def get_ktransformers_config(config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -166,11 +165,11 @@ def get_ktransformers_config(config: dict[str, Any] | None = None) -> dict[str, 
     Returns
     -------
     dict
-        KTransformers-specific configuration (base_url, force_install, etc.).
+        KTransformers-specific configuration (base_url, etc.).
     """
     if config is None:
         config = load_backend_config()
-    return config.get("ktransformers", {"base_url": "http://localhost:8083", "force_install": False, "unattended_install": False})
+    return config.get("ktransformers", {"base_url": "http://127.0.0.1:8083"})
 
 
 def suggest_backend(model_path: str, hardware_config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -205,7 +204,7 @@ def suggest_backend(model_path: str, hardware_config: dict[str, Any] | None = No
         hw = HardwareInfo(**hardware_config)
 
     # Use the router to select
-    router = BackendRouter(mode="auto", ktransformers_force_install=False, unattended_install=False)
+    router = BackendRouter(mode="auto")
     try:
         selected_backend, selection_info = router.select_backend(model_path, hardware=hw)
         return {

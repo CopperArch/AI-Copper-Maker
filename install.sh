@@ -31,7 +31,7 @@ cat <<'EOF'
   ██║     ██║     ██║╚██╔╝██║    ██║     ██║   ██║██║  ██║██╔══╝  ██╔══██╗
   ███████╗███████╗██║ ╚═╝ ██║    ╚██████╗╚██████╔╝██████╔╝███████╗██║  ██║
   ╚══════╝╚══════╝╚═╝     ╚═╝     ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝╚═╝  ╚═╝
-  AI Copper Maker — Uncensored Edition REV 1.1
+  AI Copper Maker — Uncensored Edition
 EOF
 echo -e "${NC}"
 
@@ -62,11 +62,13 @@ if [ -n "$DOCKER_CMD" ]; then
             warn "docker-compose not found, building manually..."
             $DOCKER_CMD build -t llm-coder .
             $DOCKER_CMD run -d --name llm-coder-ollama -v ollama-models:/root/.ollama --network host ollama/ollama
-            $DOCKER_CMD run -d --name llm-coder-app -p 127.0.0.1:8081:8081 -e OLLAMA_HOST=http://localhost:11434 -v projects:/root/Downloads/LLM-CODER llm-coder
+            # Host network, as in docker-compose.yml: the app listens on
+            # 127.0.0.1 only, which a published port cannot reach.
+            $DOCKER_CMD run -d --name llm-coder-app --network host -e OLLAMA_HOST=http://localhost:11434 -v projects:/root/Downloads/LLM-CODER llm-coder
         }
         echo ""
         echo -e "${GREEN}╔══════════════════════════════════════════════════════╗${NC}"
-        echo -e "${GREEN}║  AI Copper Maker — Uncensored Edition v0.1.1             ║${NC}"
+        echo -e "${GREEN}║  AI Copper Maker — Uncensored Edition                ║${NC}"
         echo -e "${GREEN}║  Running in Docker!                                 ║${NC}"
         echo -e "${GREEN}║  Open http://localhost:8081                         ║${NC}"
         echo -e "${GREEN}╚══════════════════════════════════════════════════════╝${NC}"
@@ -91,7 +93,10 @@ if ! command -v ollama &>/dev/null; then
     # publish one) and `--noconfirm` installs it with no chance to review the
     # PKGBUILD first, so AUR is only used as a last-resort fallback if the
     # official installer itself fails, not tried ahead of it.
-    curl -fsSL https://ollama.com/install.sh | sh || {
+    # On a Mac its last step opens the new app by name, which fails until macOS
+    # has noticed the app; step 2 below opens it by its path instead.
+    curl -fsSL https://ollama.com/install.sh | OLLAMA_NO_START=1 sh || {
+        [ "$(uname -s)" = "Linux" ] || error "Could not install Ollama. Install it from https://ollama.com/download, then run this script again."
         warn "Official installer failed, trying an AUR helper as a fallback..."
         if command -v yay &>/dev/null; then
             yay -S --noconfirm "$OLLAMA_PKG"
@@ -124,23 +129,35 @@ fi
 
 # ── 2. Start Ollama daemon ─────────────────────────────────────────────────────
 info "Starting Ollama daemon..."
+ollama_answers() { curl -fs -o /dev/null --max-time 2 http://127.0.0.1:11434/api/version; }
 if ! pgrep -x ollama &>/dev/null; then
-    detect_rdna4_gpu && export HSA_OVERRIDE_GFX_VERSION=11.0.2
-    nohup ollama serve > /tmp/ollama.log 2>&1 &
-    sleep 3
+    # The Mac app also starts Ollama again after a restart.
+    [ -d /Applications/Ollama.app ] && open /Applications/Ollama.app --args hidden && sleep 8
+    if ! ollama_answers; then
+        detect_rdna4_gpu && export HSA_OVERRIDE_GFX_VERSION=11.0.2
+        nohup ollama serve > /tmp/ollama.log 2>&1 &
+    fi
 fi
-success "Ollama daemon running"
+for _ in $(seq 20); do ollama_answers && break; sleep 1; done
+if ollama_answers; then success "Ollama daemon running"; else warn "Ollama does not answer yet. If it stays that way, start it with: ollama serve"; fi
 
 # ── 3. Detect hardware and recommend models ────────────────────────────────────
 info "Detecting hardware..."
 
-SYS_RAM_GB=$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 0)
+if [ "$(uname -s)" = "Darwin" ]; then
+    SYS_RAM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+else
+    SYS_RAM_GB=$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 0)
+fi
 
 GPU_VENDOR="none"
 GPU_NAME="(none detected)"
 GPU_VRAM_GB=0
 
-if command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null; then
+if [ "$(uname -s)/$(uname -m)" = "Darwin/arm64" ]; then
+    GPU_VENDOR="apple"
+    GPU_NAME=$(sysctl -n machdep.cpu.brand_string)
+elif command -v nvidia-smi &>/dev/null && nvidia-smi &>/dev/null; then
     GPU_VENDOR="nvidia"
     GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
     GPU_VRAM_GB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1 | awk '{printf "%.0f", $1/1024}')
@@ -180,7 +197,7 @@ fi
 # Pick the best-fitting model for the detected budget. These are official
 # Ollama library tags (same ones the backend's /api/models/catalog serves).
 # The app's "uncensored" behavior mainly comes from its system prompt (see
-# UNCENSORED_SYSTEM in backend/main.py), not from requiring specially
+# UNCENSORED_SYSTEM in backend/core.py), not from requiring specially
 # abliterated weights, so a stock coder model works well at every tier;
 # qwen2.5-coder:32b-abliterated is offered separately as a true-weights
 # uncensored option where hardware can actually run it.
@@ -243,8 +260,11 @@ fi
 info "Setting up Python environment..."
 cd "$SCRIPT_DIR/backend"
 
-if [[ ! -d "venv" ]]; then
-    python3 -m venv venv
+# A failed "venv" leaves a folder without pip behind, so look for pip itself.
+if [[ ! -x "venv/bin/pip" ]]; then
+    command -v python3 &>/dev/null || error "Python 3 not found. Install Python 3.11 or newer, then run this script again."
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || error "$(python3 --version) is too old. Install Python 3.11 or newer (on a Mac: brew install python), then run this script again."
+    python3 -m venv --clear venv || error "Could not create the Python environment. On Debian/Ubuntu: sudo apt install python3-venv, then run this script again."
     success "Virtual environment created"
 fi
 
@@ -357,6 +377,11 @@ if [ "$(uname -s)" = "Darwin" ]; then
 	</array>
 	<key>WorkingDirectory</key>
 	<string>$SCRIPT_DIR/backend</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>$HOME/.cargo/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
@@ -384,7 +409,7 @@ PLISTEOF
             warn "Could not load the launch agent — try manually: launchctl load -w $PLIST_PATH"
         fi
     else
-        info "Skipping launch agent — run ./launch.sh manually when you want to use LLM Coder"
+        info "Skipping launch agent — run ./launch.sh manually when you want to use AI Copper Maker"
     fi
 else
     read -rp "Install AI Copper Maker as a systemd user service (auto-start, keeps Routines running)? [y/N]: " install_service
@@ -393,7 +418,7 @@ else
         mkdir -p "$SERVICE_DIR"
         cat > "$SERVICE_DIR/llm-coder.service" <<SERVICEEOF
 [Unit]
-Description=LLM Coder - Uncensored Edition
+Description=AI Copper Maker
 After=network.target
 
 [Service]
@@ -422,14 +447,14 @@ SERVICEEOF
             warn "Could not enable the service (is systemd user linger enabled? try: loginctl enable-linger \$USER)"
         fi
     else
-        info "Skipping systemd service — run ./launch.sh manually when you want to use LLM Coder"
+        info "Skipping systemd service — run ./launch.sh manually when you want to use AI Copper Maker"
     fi
 fi
 
 # ── 6. Done ────────────────────────────────────────────────────────────────────
 echo ""
 echo -e "${GREEN}╔══════════════════════════════════════════════════════╗${NC}"
-echo -e "${GREEN}║  AI Copper Maker — Uncensored Edition REV 1.1            ║${NC}"
+echo -e "${GREEN}║  AI Copper Maker — Uncensored Edition                ║${NC}"
 echo -e "${GREEN}║  Installation complete!                             ║${NC}"
 echo -e "${GREEN}║  Run: ./launch.sh (or the auto-start service, if set up)║${NC}"
 echo -e "${GREEN}╚══════════════════════════════════════════════════════╝${NC}"

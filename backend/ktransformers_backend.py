@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-import json
 import logging
-import os
 from typing import Any
 
+from http_util import PROBE_TIMEOUT, server_url
 from inference_backend import (
     InferenceBackend,
     ModelCapabilities,
     get_registry,
+    openai_chat,
+    openai_chat_stream,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ class KTransformersBackend(InferenceBackend):
     """
 
     def __init__(self, base_url: str | None = None, **kwargs: Any) -> None:
-        self._base_url = base_url or os.environ.get("KTRANSFORMERS_HOST", "http://localhost:8083")
+        self._base_url = base_url or server_url("KTRANSFORMERS_HOST", 8083)
         self._loaded_model: str | None = None
         self._supports_streaming = True
 
@@ -44,7 +45,7 @@ class KTransformersBackend(InferenceBackend):
         import httpx
 
         try:
-            with httpx.Client(timeout=5) as client:
+            with httpx.Client(timeout=PROBE_TIMEOUT) as client:
                 r = client.get(f"{self._base_url}/health")
                 if r.status_code == 200:
                     data = r.json()
@@ -69,7 +70,8 @@ class KTransformersBackend(InferenceBackend):
 
         From the client side, no Python packages need be installed since
         communication is via HTTP."""
-        installed, compatible = self.health_check().values()
+        health = self.health_check()
+        installed, compatible = health["installed"], health["compatible"]
         return {
             "met": installed and compatible,
             "missing": [] if installed else ["KTransformers server not reachable at " + self._base_url],
@@ -153,89 +155,13 @@ class KTransformersBackend(InferenceBackend):
     # Interface: generate (non-streaming)
     # ------------------------------------------------------------------
     async def generate(self, model_id: str, messages: list, **kwargs: Any) -> str:
-        """Generate text via the KTransformers OpenAI-compatible server (non-streaming).
+        return await openai_chat(self._base_url, model_id.removeprefix("ktransformers/"), messages,
+                                 kwargs.get("temperature", 0.2))
 
-        Mirrors the logic in main.py:_llm_complete for the KTransformers
-        branch — POST to {base_url}/v1/chat/completions.
-        """
-        import httpx
-
-        bare_model = model_id
-        if bare_model.startswith("ktransformers/"):
-            bare_model = bare_model.split("/", 1)[1]
-
-        payload = {
-            "model": bare_model,
-            "messages": messages,
-            "stream": False,
-            "temperature": kwargs.get("temperature", 0.2),
-        }
-        async with httpx.AsyncClient(timeout=120) as client:
-            r = await client.post(
-                f"{self._base_url}/v1/chat/completions",
-                json=payload,
-            )
-            r.raise_for_status()
-            choices = r.json().get("choices") or [{}]
-            return (choices[0].get("message") or {}).get("content", "")
-
-    # ------------------------------------------------------------------
-    # Interface: generate (streaming)
-    # ------------------------------------------------------------------
     async def generate_stream(self, model_id: str, messages: list, **kwargs: Any):
-        """Generate text via the KTransformers OpenAI-compatible server (streaming).
-
-        Yields events in the agent-loop's shape:
-          {"type": "token", "content": ...}
-          {"type": "usage", "usage": {...}}
-        and finally {"type": "usage", "usage": {...}}}.
-        """
-        import httpx
-
-        bare_model = model_id
-        if bare_model.startswith("ktransformers/"):
-            bare_model = bare_model.split("/", 1)[1]
-
-        payload = {
-            "model": bare_model,
-            "messages": messages,
-            "stream": True,
-            "temperature": kwargs.get("temperature", 0.2),
-            "stream_options": {"include_usage": True},
-        }
-        async with httpx.AsyncClient(timeout=120) as client:
-            async with client.stream(
-                "POST",
-                f"{self._base_url}/v1/chat/completions",
-                json=payload,
-            ) as r:
-                r.raise_for_status()
-                async for chunk in r.aiter_bytes():
-                    for line in chunk.decode(errors="replace").split("\n"):
-                        line = line.strip()
-                        if not line.startswith("data:"):
-                            continue
-                        payload = line[len("data:"):].strip()
-                        if payload == "[DONE]" or not payload:
-                            continue
-                        try:
-                            data = json.loads(payload)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = data.get("choices") or [{}]
-                        if isinstance(choices, dict):
-                            choices = [choices]
-                        if choices and isinstance(choices[0], dict):
-                            delta = choices[0].get("delta") or {}
-                            content = delta.get("content")
-                            if content:
-                                yield {"type": "token", "content": content}
-                            usage_field = data.get("usage")
-                            if usage_field:
-                                from main import _normalize_provider_usage
-
-                                yield {"type": "usage", "usage": _normalize_provider_usage(usage_field)}
-                yield {"type": "usage", "usage": {}}
+        async for event in openai_chat_stream(self._base_url, model_id.removeprefix("ktransformers/"), messages,
+                                              kwargs.get("temperature", 0.2)):
+            yield event
 
     # ------------------------------------------------------------------
     # Interface: unload_model
@@ -293,22 +219,5 @@ class KTransformersBackend(InferenceBackend):
         )
 
 
-# Auto-register this backend when the module is imported
-_registry = get_registry()
-# Only register if KTransformers server seems available (health check)
-# We do a lazy check — the registry will have the backend registered
-# but it will report "not installed" until the server is actually running.
-# This way the main app never fails on import.
-try:
-    # Attempt a quick health check; if it fails, we still register but
-    # the backend will report unavailable
-    import httpx
-
-    test_url = os.environ.get("KTRANSFORMERS_HOST", "http://localhost:8083")
-    with httpx.Client(timeout=2) as client:
-        r = client.get(f"{test_url}/health")
-    _registry.register("ktransformers", KTransformersBackend(base_url=test_url))
-except Exception:
-    # KTransformers server not available at import time — that's expected.
-    # The backend will be queried on-demand via the router.
-    pass
+# Registering doesn't contact the server; health_check() does, when asked.
+get_registry().register("ktransformers", KTransformersBackend())

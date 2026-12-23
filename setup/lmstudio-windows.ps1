@@ -1,4 +1,4 @@
-# Headless LM Studio (llmster) setup for Windows.
+﻿# Headless LM Studio (llmster) setup for Windows.
 #
 # UNVERIFIED: the install command below is Windows' official one per
 # https://lmstudio.ai/docs/developer/core/headless. Everything after that —

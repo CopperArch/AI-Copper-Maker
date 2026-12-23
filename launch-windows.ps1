@@ -1,14 +1,14 @@
-<#
+﻿<#
 .SYNOPSIS
-    LLM Coder - Uncensored Edition - Windows launcher.
+    AI Copper Maker - Windows launcher.
 
 .DESCRIPTION
     Windows equivalent of launch.sh: starts Ollama if it isn't already
     running, starts the FastAPI backend from the venv created by
     install-windows.ps1, and opens the browser to it.
 
-    UNVERIFIED: written without a Windows machine to test against. Review
-    before relying on it, and report back anything that doesn't work.
+    Keep this file's UTF-8 mark (BOM): Windows PowerShell 5.1 misreads the
+    script without it.
 
 .PARAMETER NoBrowser
     Skip auto-opening the browser — used by the logon Scheduled Task
@@ -32,14 +32,17 @@ $Port = 8081
 
 $env:OLLAMA_MAX_LOADED_MODELS = "1"
 $env:OLLAMA_NUM_PARALLEL = "1"
-$env:OLLAMA_KEEP_ALIVE = "0"
 
 # Start Ollama if it isn't already running.
 $ollamaProc = Get-Process ollama -ErrorAction SilentlyContinue
 if (-not $ollamaProc) {
     Write-Host "Starting Ollama..."
-    Start-Process -FilePath "ollama" -ArgumentList "serve" -WindowStyle Hidden
-    Start-Sleep -Seconds 3
+    if (Get-Command ollama -ErrorAction SilentlyContinue) {
+        Start-Process -FilePath "ollama" -ArgumentList "serve" -WindowStyle Hidden
+        Start-Sleep -Seconds 3
+    } else {
+        Write-Host "[WARN] Ollama is not installed - only cloud models and other local servers will work." -ForegroundColor Yellow
+    }
 } else {
     Write-Host "Ollama already running."
 }
@@ -59,12 +62,20 @@ if (-not (Test-Path $venvPython)) {
     exit 1
 }
 
-Write-Host "Starting LLM Coder backend on http://localhost:$Port"
+Write-Host "Starting AI Copper Maker backend on http://localhost:$Port"
 $backendProc = Start-Process -FilePath $venvPython `
     -ArgumentList "-m", "uvicorn", "main:app", "--host", $Bind, "--port", $Port `
     -WorkingDirectory $backendDir -WindowStyle Hidden -PassThru
 
-Start-Sleep -Seconds 2
+# Open the browser as soon as the backend answers.
+foreach ($try in 1..60) {
+    try { Invoke-WebRequest "http://127.0.0.1:$Port/api/version" -UseBasicParsing -TimeoutSec 2 | Out-Null; break } catch { }
+    if ($backendProc.HasExited) {
+        Write-Host "[ERR] The backend stopped while starting. Run install-windows.ps1 again to repair it." -ForegroundColor Red
+        exit 1
+    }
+    Start-Sleep -Milliseconds 250
+}
 
 if (-not $NoBrowser) {
     Start-Process "http://localhost:$Port"
@@ -72,7 +83,7 @@ if (-not $NoBrowser) {
 
 Write-Host ""
 Write-Host "╔══════════════════════════════════════════════════════╗"
-Write-Host "║  LLM Coder — Uncensored Edition REV 1.1             ║"
+Write-Host "║  AI Copper Maker — Uncensored Edition                ║"
 Write-Host "║  Running at http://localhost:$Port                    ║"
 Write-Host "║  Chat · Agent · Email · Calendar · Skills · Routines ║"
 Write-Host "║  Search (web + semantic) · Files · Code Run · Backup ║"
@@ -83,6 +94,8 @@ try {
     Wait-Process -Id $backendProc.Id
 } finally {
     if (-not $backendProc.HasExited) {
+        # Stop-Process gives the backend no chance to free the selected model's memory itself.
+        try { Invoke-RestMethod "http://127.0.0.1:$Port/api/models/release" -Method Post -TimeoutSec 6 | Out-Null } catch { }
         Stop-Process -Id $backendProc.Id -Force -ErrorAction SilentlyContinue
     }
     Write-Host "Stopped."

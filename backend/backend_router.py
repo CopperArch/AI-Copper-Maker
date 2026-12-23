@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from typing import Any
 
 from hardware_detector import (
@@ -9,6 +8,7 @@ from hardware_detector import (
     check_gpu_memory_fitness,
     HardwareInfo,
 )
+from http_util import server_url
 from inference_backend import (
     InferenceBackend,
     ModelCapabilities,
@@ -53,8 +53,6 @@ class BackendRouter:
         self,
         mode: str | None = None,
         airllm_base_url: str | None = None,
-        ktransformers_force_install: bool = False,
-        unattended_install: bool = False,
     ) -> None:
         """Initialize the BackendRouter.
 
@@ -65,20 +63,10 @@ class BackendRouter:
             Defaults to "auto".
         airllm_base_url : str | None
             Base URL for the AirLLM server. Defaults to AIRLLM_HOST env var
-            or "http://localhost:8082".
-        ktransformers_force_install : bool
-            If True, attempt to install KTransformers in auto mode if it's not
-            installed but the model appears compatible. Defaults to False.
-        unattended_install : bool
-            If True, install dependencies without prompting for confirmation.
-            Defaults to False (prompts for confirmation).
+            or "http://127.0.0.1:8082".
         """
         self.mode = mode or self.DEFAULT_MODE
-        self._airllm_base_url = airllm_base_url or os.environ.get(
-            "AIRLLM_HOST", "http://localhost:8082"
-        )
-        self._ktransformers_force_install = ktransformers_force_install
-        self._unattended_install = unattended_install
+        self._airllm_base_url = airllm_base_url or server_url("AIRLLM_HOST", 8082)
         self._registry = get_registry()
 
         # Ensure AirLLM backend is registered
@@ -205,231 +193,31 @@ class BackendRouter:
     def _select_ktransformers(
         self, model_caps: ModelCapabilities, hardware: HardwareInfo
     ) -> tuple[InferenceBackend, dict[str, Any]]:
-        """Select KTransformers backend, verifying installation and compatibility.
-
-        If KTransformers is not installed, this will either:
-        - In auto mode: attempt to install it (with confirmation) if the model
-          appears compatible
-        - In explicit ktransformers mode: raise an error explaining what's needed
-        """
-        # Check if KTransformers is importable/available
-        try:
-            import ktransformers  # noqa: F401
-
-            kt_available = True
-        except ImportError:
-            kt_available = False
-
-        if kt_available:
-            # KTransformers is installed — verify it can handle this model
-            try:
-                backend = self._registry.get("ktransformers")
-                if backend is None:
-                    from ktransformers_backend import KTransformersBackend as _KTBackend
-
-                    backend = _KTBackend()
-                    self._registry.register("ktransformers", backend)
-
-                # Health check
-                health = backend.health_check()
-                if not health.get("installed", False):
-                    raise BackendSelectionError(
-                        "KTransformers is installed but not properly functional.",
-                        suggested_action="Reinstall KTransformers: pip install ktransformers",
-                    )
-
-                # Check model compatibility
-                model_check = backend.check_model(model_caps)
-                if not model_check.get("compatible", False):
-                    raise BackendSelectionError(
-                        f"KTransformers reports model not compatible: {model_check.get('reason', 'unknown')}",
-                        suggested_action="Check model architecture/quantization compatibility",
-                    )
-
-                selection_info = {
-                    "mode": "ktransformers",
-                    "reason": "KTransformers selected — model compatible with detected hardware",
-                    "alternatives": [],
-                    "install_required": False,
-                }
-                return backend, selection_info
-
-            except ImportError:
-                # KTransformers import failed even though import appeared to work
-                kt_available = False
-
-        # KTransformers not available — handle based on mode
-        if self.mode == "ktransformers":
-            raise BackendSelectionError(
-                "KTransformers backend explicitly requested but KTransformers is not installed. "
-                "Install with: pip install ktransformers\n"
-                "Note: KTransformers requires kt-kernel and sglang-kt packages for full functionality.",
-                suggested_action="pip install ktransformers [and kt-kernel sglang-kt]",
-            )
-
-        # mode == "auto" — try to install if configured to do so
-        if self._ktransformers_force_install or self._should_attempt_install(
-            model_caps, hardware
-        ):
-            return self._install_and_select_ktransformers(model_caps, hardware)
-
-        # Auto mode: suggest KTransformers as an alternative but don't force install
-        selection_info = {
-            "mode": "auto",
-            "reason": "KTransformers not installed — AirLLM selected as fallback. "
-            "Install KTransformers for MoE model support.",
-            "alternatives": [
-                {
-                    "backend": "ktransformers",
-                    "reason": "Best for MoE models with CPU/GPU heterogeneous computing",
-                    "install_required": True,
-                }
-            ],
-            "install_required": True,
-        }
-        # In auto mode without forced install, fall through to AirLLM
-        return self._select_airllm(model_caps, hardware)
-
-    def _should_attempt_install(
-        self, model_caps: ModelCapabilities, hardware: HardwareInfo
-    ) -> bool:
-        """Determine whether we should attempt KTransformers installation.
-
-        We attempt installation when:
-        - The model is MoE (KTransformers excels at MoE)
-        - OR the model has large parameter count and KTransformers could help
-        - AND hardware has some GPU support (even limited) or good CPU
-        - User has not explicitly disabled unattended install
-        """
-        # MoE models are the primary use case for KTransformers
-        if model_caps.is_moe:
-            return True
-
-        # Large models (>30B) could benefit from KTransformers heterogeneous computing
-        if model_caps.parameter_count and model_caps.parameter_count > 30_000_000_000:
-            return True
-
-        # If we have GPU with some VRAM, KTransformers CPU/GPU hybrid could help
-        if hardware.has_gpu and hardware.gpu_vram_mb and hardware.gpu_vram_mb < 24000:
-            # Small GPU (e.g. 8GB-12GB) — KTransformers hybrid could offload experts to CPU
-            return True
-
-        return False
-
-    def _install_and_select_ktransformers(
-        self, model_caps: ModelCapabilities, hardware: HardwareInfo
-    ) -> tuple[InferenceBackend, dict[str, Any]]:
-        """Attempt to install KTransformers and then select it.
-
-        Note: This is a best-effort installation. The router does NOT blindly
-        install every available backend. It only installs KTransformers when:
-        - The user/configured setting permits it
-        - The model appears compatible (MoE or very large)
-        - We can verify the installation afterwards
-        """
+        """Select KTransformers because it was asked for by name. It is never
+        swapped for another backend: if its server isn't running, say so."""
         from ktransformers_backend import KTransformersBackend
 
-        # Check if already registered
         backend = self._registry.get("ktransformers")
         if backend is None:
             backend = KTransformersBackend()
             self._registry.register("ktransformers", backend)
-
-        # Health check before install
-        health = backend.health_check()
-        if health.get("installed", False):
-            # Already installed, just verify compatibility
-            model_check = backend.check_model(model_caps)
-            if model_check.get("compatible", False):
-                selection_info = {
-                    "mode": "ktransformers",
-                    "reason": "KTransformers already installed and model compatible",
-                    "alternatives": [],
-                    "install_required": False,
-                }
-                return backend, selection_info
+        if not backend.health_check().get("installed", False):
             raise BackendSelectionError(
-                f"KTransformers installed but model not compatible: {model_check.get('reason', 'unknown')}",
-                suggested_action="Select a different model or check quantization compatibility",
+                "KTransformers was requested, but no KTransformers server is running.",
+                suggested_action="Install it with `pip install ktransformers kt-kernel sglang-kt`, "
+                "start its server, and set KTRANSFORMERS_HOST if it isn't on this machine's port 8083",
             )
-
-        # Attempt installation
-        selection_info = {
+        model_check = backend.check_model(model_caps)
+        if not model_check.get("compatible", False):
+            raise BackendSelectionError(
+                f"KTransformers reports model not compatible: {model_check.get('reason', 'unknown')}",
+                suggested_action="Check model architecture/quantization compatibility",
+            )
+        return backend, {
             "mode": "ktransformers",
-            "reason": "Attempting to install KTransformers for model compatibility",
+            "reason": "KTransformers selected — server running and model compatible",
             "alternatives": [],
-            "install_required": True,
-            "install_in_progress": True,
-        }
-
-        # In unattended mode, proceed with installation
-        if self._unattended_install:
-            install_result = self._perform_ktransformers_install()
-        else:
-            # Prompt user — in a real UI, this would be a dialog
-            # For now, we'll attempt it and log the decision
-            logger.info(
-                "KTransformers not installed. Attempting installation for MoE model compatibility. "
-                "Use --unattended-install to skip this prompt, or --backend airllm to force AirLLM."
-            )
-            install_result = self._perform_ktransformers_install()
-
-        # Verify installation
-        if install_result.get("success", False):
-            # Re-check health and compatibility
-            health = backend.health_check()
-            if health.get("installed", False):
-                model_check = backend.check_model(model_caps)
-                if model_check.get("compatible", False):
-                    selection_info["install_in_progress"] = False
-                    selection_info["install_required"] = False
-                    selection_info["reason"] = (
-                        "KTransformers installed successfully and model is compatible"
-                    )
-                    return backend, selection_info
-                selection_info["reason"] = (
-                    f"KTransformers installed but model not fully compatible: "
-                    f"{model_check.get('reason', 'unknown')}"
-                )
-            else:
-                selection_info["reason"] = (
-                    "KTransformers installation reported success but health check failed"
-                )
-        else:
-            selection_info["reason"] = (
-                f"KTransformers installation failed: {install_result.get('error', 'unknown error')}"
-            )
-
-        # Fall back to AirLLM if installation failed or failed verification
-        logger.warning(
-            "KTransformers installation/verification failed, falling back to AirLLM: %s",
-            selection_info["reason"],
-        )
-        return self._select_airllm(model_caps, hardware)
-
-    def _perform_ktransformers_install(self) -> dict[str, Any]:
-        """Perform the KTransformers installation.
-
-        In a real implementation, this would use the project's package manager
-        and environment management system. For now, we return a guidance dict.
-
-        Returns
-        -------
-        dict
-            - "success": bool
-            - "error": str | None  # if failed
-        """
-        # This is a placeholder — actual installation would use:
-        # - pip install ktransformers[optional deps]
-        # - pip install kt-kernel sglang-kt
-        # - System package checks (ROCm, CUDA versions)
-        # - Validation after install
-
-        # For now, just return guidance
-        return {
-            "success": False,
-            "error": "KTransformers installation not automated in this version. "
-            "Please install manually: pip install ktransformers kt-kernel sglang-kt",
+            "install_required": False,
         }
 
     def _select_auto(

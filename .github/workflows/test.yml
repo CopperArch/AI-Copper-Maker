@@ -1,0 +1,155 @@
+name: Test
+
+on:
+  push:
+    branches: [master, overhaul]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm, macos-latest, macos-15-intel]
+        python: ["3.11", "3.14"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -c "import platform; print(platform.platform(), platform.machine())"
+      - run: pip install -r requirements.txt pytest pytest-github-actions-annotate-failures
+      - run: python -m pytest -q tests
+      - name: Start the server and ask it for the page
+        run: |
+          python -m uvicorn main:app --host 127.0.0.1 --port 8081 &
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:8081/api/version && break; sleep 0.5; done
+          curl -fs http://127.0.0.1:8081/ | grep "<title>"
+          curl -fs http://127.0.0.1:8081/api/health
+          kill %1
+
+  mac-install:
+    name: Mac install, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - name: Install as a user would, with Ollama and the login agent
+        run: |
+          # skip the model download, no language servers, start with the Mac
+          set -o pipefail
+          printf '6\nn\ny\n' | ./install.sh 2>&1 | tee install.log
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:8081/api/version && break; sleep 1; done
+          curl -fs http://127.0.0.1:8081/ | grep "<title>"
+          curl -fs http://127.0.0.1:8081/api/system/ram | tee ram.json
+          python3 -c 'import json; r = json.load(open("ram.json")); assert r["total_gb"] > 4 and 0 < r["available_gb"] <= r["total_gb"], r'
+      - name: Get an answer from a real model
+        run: |
+          ollama pull qwen2.5-coder:0.5b
+          ask() { curl -fsS --max-time 300 -H 'Content-Type: application/json' "http://127.0.0.1:8081$1" -d "$2"; }
+          ask /api/models/select '{"model": "qwen2.5-coder:0.5b"}' | tail -c 300
+          ask /api/execute '{"language": "python", "code": "print(6 * 7)"}' | tee run.txt | tail -c 300
+          grep -q 42 run.txt
+          ollama ps
+      - if: failure()
+        run: |
+          for log in install.log ~/Library/Logs/LLMCoder/stderr.log /tmp/ollama.log; do
+            [ -s "$log" ] || continue
+            echo "::error title=$(basename "$log")::$(tail -n 25 "$log" | perl -pe 's/\e\[[0-9;]*m//g; s/%/%25/g; s/.*\r(?=.)//; s/\r//; s/\n/%0A/')"
+          done
+
+  docker:
+    name: Docker, ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker compose config -q
+      - run: docker build -t ai-copper-maker .
+      - run: |
+          docker run -d --name app --network host ai-copper-maker
+          for _ in $(seq 60); do curl -fs http://127.0.0.1:8081/api/version && break; sleep 0.5; done
+          curl -fs http://127.0.0.1:8081/api/lsp/status || { docker logs app; exit 1; }
+
+  windows-installer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
+      - run: windows-installer/build.sh
+      - uses: actions/upload-artifact@v5
+        with:
+          name: AI-Copper-Maker-Setup
+          path: windows-installer/dist/*.exe
+
+  windows-installer-run:
+    needs: windows-installer
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v5
+        with:
+          name: AI-Copper-Maker-Setup
+      - name: Install, set up, launch and uninstall
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          trap { "::error title=Line $($_.InvocationInfo.ScriptLineNumber)::$_ $((Get-Content app.log, app.err -Tail 12 -ErrorAction SilentlyContinue) -join '%0A')"; exit 1 }
+          # The model download is not part of this test, so a stand-in answers for Ollama.
+          New-Item -ItemType Directory stub | Out-Null
+          Set-Content stub\ollama.cmd "@echo stand-in %*"
+          $env:Path = "$PWD\stub;$env:Path"
+          $app = "$env:LOCALAPPDATA\Programs\AI-Copper-Maker"
+          $start = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\AI Copper Maker"
+          Start-Process .\AI-Copper-Maker-Setup.exe /S -Wait
+          foreach ($f in "$app\backend\main.py", "$start\AI Copper Maker.lnk") { if (-not (Test-Path $f)) { throw "missing $f" } }
+          "6", "n", "n" | powershell -NoProfile -ExecutionPolicy Bypass -File "$app\install-windows.ps1" | Tee-Object app.log
+          if ($LASTEXITCODE) { throw "install-windows.ps1 failed" }
+          $launch = Start-Process powershell "-NoProfile -ExecutionPolicy Bypass -File `"$app\launch-windows.ps1`" -NoBrowser" -PassThru -RedirectStandardOutput app.log -RedirectStandardError app.err
+          foreach ($i in 1..60) { try { $page = Invoke-WebRequest http://127.0.0.1:8081/ -UseBasicParsing; break } catch { Start-Sleep 1 } }
+          if ($page.StatusCode -ne 200) { throw "the app does not answer" }
+          # The launcher leaves by itself once its backend is gone, and taskkill calls that an error.
+          # What counts is that both have stopped.
+          taskkill /T /F /PID $launch.Id
+          if ($LASTEXITCODE) { "::notice title=taskkill::exit code $LASTEXITCODE" }
+          $running = { (Get-Process -Id $launch.Id -ErrorAction SilentlyContinue) -or (Get-NetTCPConnection -State Listen -LocalPort 8081 -ErrorAction SilentlyContinue) }
+          foreach ($i in 1..20) { if (-not (& $running)) { break }; Start-Sleep 1 }
+          if (& $running) { throw "the app did not stop" }
+          Start-Process "$app\Uninstall.exe" /S -Wait
+          foreach ($i in 1..30) { if (-not (Test-Path "$app\backend")) { break }; Start-Sleep 1 }
+          foreach ($f in "$app\backend", $start) { if (Test-Path $f) { throw "left behind: $f" } }
+          exit 0
